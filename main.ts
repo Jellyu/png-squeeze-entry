@@ -20,7 +20,8 @@ const FULL_REFINEMENT_BYTES=1048576;
 const ADAPTIVE_BUDGET=2097152;
 const SMALL_CHAIN=512,SMALL_PASSES=4,SMALL_SPLIT=400;
 const LARGE_PASSES=1;
-const REGION_PASSES=11;
+const REGION_PASSES=13;
+const SMALL_MATCH_PASSES=3;
 const SMALL_LAYOUT=0,LARGE_LAYOUT=0;
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
@@ -338,7 +339,8 @@ async function createCEngine(){
   wasi.proc_exit=code=>{throw Error(`WASI exit ${code}`);};
   const {instance}=await WebAssembly.instantiate(Buffer.from(ENGINE_WASM_BASE64,'base64'),{wasi_snapshot_preview1:wasi});
   const ex=instance.exports;ex._initialize?.();
-  return function compressC(raw,chain,passes,blockSize,adaptiveBudget,split,legacy=false,floorPasses=0,layoutThreshold=0,adaptiveOrder=0,adaptivePasses=1){
+  return function compressC(raw,chain,passes,blockSize,adaptiveBudget,split,legacy=false,floorPasses=0,layoutThreshold=0,adaptiveOrder=0,adaptivePasses=1,matchRefinement=0){
+    ex.ce_set_match_refinement(matchRefinement);
     ex.ce_set_adaptive_order(adaptiveOrder);
     ex.ce_set_adaptive_passes(adaptivePasses);
     ex.ce_set_legacy_mode(legacy?1:0);
@@ -439,12 +441,15 @@ for(const c of candidates){
     {raw:c.adaptiveRaw,chain:0,passes:1,block:262144,budget:0,split:0,legacy:false,floor:0,layout:0}
   ];
   for(const q of probes){
+    // Literal-only Deflate spends at least one bit per input byte, plus zlib's
+    // six wrapper bytes. This bound also covers stored blocks.
+    if(q.chain<=0&&Math.ceil(q.raw.length/8)+6>=c.floorSize)continue;
     try{publish(c,compressC(q.raw,q.chain,q.passes,q.block,q.budget,q.split,q.legacy,q.floor,q.layout,2,c.unfiltered?1:REGION_PASSES));}
     catch(err){/* Retain the smallest complete, verified candidate already written. */}
   }
 }
 for(const c of candidates){
   if(c.raw.length>FULL_REFINEMENT_BYTES)continue;
-  try{publish(c,compressC(c.raw,SMALL_CHAIN,SMALL_PASSES,BLOCK_SIZE,ADAPTIVE_BUDGET,SMALL_SPLIT));}
+  try{publish(c,compressC(c.raw,SMALL_CHAIN,SMALL_PASSES,BLOCK_SIZE,ADAPTIVE_BUDGET,SMALL_SPLIT,false,0,0,0,1,SMALL_MATCH_PASSES));}
   catch(err){/* Keep the smallest verified candidate already published. */}
 }
