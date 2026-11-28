@@ -284,3 +284,439 @@ section; the orchestrator recovered the on-disk state and verified it directly:
 grade-local twice, both **737,693** (i004 709.534, i005 785.316, others at round-5 sizes),
 8/8 passed, l1.reproduced true both times, zero clock APIs in main.ts / engine-wasm.ts.
 Gain vs round 5: +2,442. Submitted as v4.
+
+## Round 7 — C/WASM tuning matrix (completed)
+
+Retained **743,572**, **+5,879** versus submitted v4. Both independent official
+invocations passed 8/8 with `l1.reproduced: true`; all PNG bytes match, and no image
+exceeds v4. Final single-entry runtime **44.03 s**, peak RSS **332.8 MiB**.
+Final whole entry **354,152 bytes including .git** (**192,617 tracked payload bytes**).
+Chosen extra search: small 512 links / 4 passes / 400-bit split; large 64 links /
+1 pass at the banked floor. Matrix: **36 configurations / 216 verified streams**.
+No commit or submission was made. Detailed chronological notes follow.
+
+This section was written before running any round-7 experiments and will be updated as
+measurements land. Banked floor: commit `18b9b25`, **737,693**. No commit or submission
+is authorized this round. Final acceptance requires two independent grade-local runs
+above that score, both `l1.reproduced: true`, with no practice image larger than v4;
+otherwise restore the banked implementation and document the result.
+
+Constraints: deterministic input-size work bounds, no clocks in TS/C; single full run
+<=45 s, peak RSS <=450 MiB, entry payload <=1,048,576 bytes. Deadline supplied by the
+user: 2026-11-29 11:30 CST. The surrounding project notes use China Standard Time
+(UTC+8), so use the earlier interpretation, **03:30 UTC**, for the working deadline.
+Benchmark scripts, caches and detailed results
+will stay outside the entry under `/tmp/png-r7` or the existing sibling forge.
+
+Planned measurements: chain links 128/256/512; DP passes 2/4/8/15 (a smaller large-stream
+subset if runtime excludes deeper settings); entropy thresholds around 400 bits;
+per-row adaptive filter judged by verified C output; Zopfli only for <=512 KiB streams
+and only if measured gains, runtime and entry size justify it. Keep the v4 floor during
+all candidate selection. No round-7 score or final configuration has yet been verified.
+
+### Initial inspection and reproducible harness
+
+- Adaptive filtering **already exists** in `makeFiltered`: each row minimizes signed
+  residual magnitude + 16 times distinct adjacent byte pairs. It is materialized for
+  the winning colour form, but v4 judges it with a literal-only C configuration
+  (`chain=0`), so actual match-finding/deeper DP still needs measurement.
+- The previous `/tmp` benchmark caches and system WASM toolchain did not survive the
+  session recovery. Recreated exact baseline/adaptive filtered buffers from the
+  unchanged v4 source; reinstalled clang-18, lld-18, wasi-libc and external `time`.
+- Saved banked main/embedded engine/C source under `/tmp/png-r7/bank`. The C threshold
+  argument now accepts an explicit entropy-gain threshold; legacy `1` still means
+  400 bits. This permits matrix experiments without changing the v4 ABI/behaviour.
+- The benchmark inflates and byte-compares **every measured C stream**, writes each
+  result immediately to its own JSON and zlib artifact, and computes scores using the
+  read-only practice manifest and a per-image banked floor. External timing stays in
+  the benchmark, never the entry. Matrix is 128/256/512 links x 2/4/8/15 passes x
+  200/400/800 bits for small; all depths at 400 and 2/4 at other thresholds for large.
+
+### First measured results
+
+- Recreated v4 outputs: PNG sizes i001 11,582; i002 48,648; i003 101,213;
+  i004 103,414; i005 15,346; i006 173,879; i007 58,150; i008 23,333.
+- First matrix point (128 links, 2 fixed passes, 400-bit split gain, 128 KiB
+  fixed blocks, 2 MiB adaptive budget): verified all eight streams, 11.625 s C work,
+  score **740,260** with v4 floor. Saves 1,713/2,097/232 bytes on i003/i006/i007;
+  remaining images retain v4. This is a cached-stream benchmark, not a full-entry grade.
+- Zopfli eligibility: all eight baseline and adaptive filtered streams are 922,320,
+  2,765,520 or 3,687,120 bytes. **Zero streams <=524,288 bytes**, so skip garnish.
+  The 213,411-byte WASM would add roughly 284,548 base64 bytes; both engines would
+  actually fit the current entry-size budget, but there is no eligible practice
+  stream on which to verify a gain. No Zopfli bytes are added to the entry.
+
+### Depth sweep, early checkpoints (400-bit threshold)
+
+At 128 links, full eight-stream cached C work measured:
+
+| Fixed passes | Floor-protected score | C seconds | Observations |
+| ---: | ---: | ---: | --- |
+| 2 | 740,260 | 11.625 | First verified improvement |
+| 4 | 742,283 | 15.470 | i001/i008 also improve |
+| 8 | 745,426 | 24.162 | Large class 17.436 s; small class 6.726 s |
+
+These timings exclude baseline search and floor work. The eight-pass point is not
+accepted as a final runtime configuration; complete-entry timing will decide that.
+A separate queued check will measure a C translation of the banked TS floor and
+compare its exact streams, followed by isolated baseline/TS profiling and adaptive
+filter experiments. The matrix continues; no entry engine bytes have changed yet.
+
+### Additional checkpoints and runtime investigation
+
+- 256 links / 2 passes / 400 bits: **742,154**, 13.595 s cached C work.
+- 256 links / 4 passes / 400 bits: **744,623**, 17.583 s cached C work.
+- 256 links / 8 passes / 400 bits: **747,459**, 28.412 s cached C work;
+  all eight individual C PNGs beat their v4 sizes. This remains experimental because
+  full-entry runtime includes baseline and floor work.
+- 128 links / 15 passes reaches **751,411** but takes 42.527 s for C alone; reject
+  that whole-set depth under the 45 s full-run cap. The small/large class measurements
+  are retained separately for selecting a feasible combination.
+- Probed exact duplicate filtered buffers across the original baseline choices:
+  none across 12/6/6/18/12/6/6/18 candidates per image. No duplicate-based baseline
+  shortcut is available. The baseline encoder is unchanged.
+- Some exploratory C timings overlap a short filter probe or CPU profiling process;
+  they are directional. Final acceptance will use an isolated external full-run
+  runtime/RSS measurement and the two official replay checks.
+
+### C runtime optimization experiment
+
+The original C Huffman builder sorts its full live-node queue on every merge. A
+candidate replaces that with a binary min-heap using the **same frequency/minimum-
+symbol order**. This changes work only, not the requested search. A deterministic
+180-case comparison (literal, distance and code-length alphabets; sparse, random and
+skewed counts) produced identical old/heap Huffman trees. Three complete practice
+configurations are now being compressed with the heap build and compared to the
+original engine's saved SHA-256 streams. The original matrix keeps its already
+instantiated module, so its results remain comparable in compression bytes.
+
+### Matrix progress and compiler experiment
+
+The 400-bit sweep is complete: same-depth whole-set scores at 512 links are
+745,905 (2 passes), 748,484 (4), 751,305 (8), and 756,962 (15). The 15-pass
+large class is far above the available full-entry allowance and will not be retained.
+The 200/800-bit sweeps are now running for all four small-stream depths and 2/4
+large-stream passes. Individual result files preserve every tested configuration.
+
+Heap C output matched all 24 old practice zlib SHA-256 streams across 128/2,
+256/4 and 512/4, in addition to the Huffman tests. This optimization alone is too
+small to justify a deep full-set configuration. A separate `-O3 -msimd128` build is
+being tested with the same ABI and output checks. The isolated CPU profile measured
+28.274 s baseline search and 11.544 s TS floor work; further stage profiling will
+show where full-run margin can be recovered. No compression/selection shortcut
+has been applied to the baseline.
+
+### Port discrepancy discovered; corrected matrix is authoritative
+
+The C-floor comparison exposed a pre-existing round-6 port bug. TS tests length-code
+range ends `34,42,50,58,66,82,98,114,130,257`; C instead used several interior lengths
+(`38,46,54,70,86,102,134`) and omitted those ends. At 64 links and nominally matching
+passes, C therefore did **not** reproduce the TS floor (e.g. i001 11,509 vs 11,444
+IDAT bytes). This invalidates the assumption that only tuning separated the engines.
+
+Corrected the normal C length table to exactly mirror TS's 33 bounded lengths.
+Preserved the old 30-entry table behind exported `ce_set_legacy_edges`, specifically
+for reproducing v4's additional C candidates. The corrected C floor is being checked
+against all eight cached TS streams before changing the entry. The final C build
+uses the equivalent heap Huffman builder and `-O3 -msimd128` (supported by Node 22).
+
+Stopped the legacy-table matrix after 21 completed configurations; these results
+remain saved as `matrix-*.json`, with 400-bit sweep complete and part of 200-bit sweep.
+They are historical diagnostics, **not final tuning choices**. Started an authoritative
+corrected-table matrix: 128/256/512 links x 2/4/8/15 small passes x 200/400/800 bits;
+large class gets the requested smaller 2/4-pass sweep at every threshold. Every case
+is still inflated and byte-compared, and written immediately under `/tmp/png-r7`.
+
+A second pre-existing port bug emerged in the same floor check: C's entropy segment
+replacement removed one segment, inserted two, but increased the count by only one
+after the removal. The active count stayed at one, silently discarding the right
+segment from further split searches. Corrected mode now replaces one with two and
+retains both; compatibility mode `ce_set_legacy_mode(1)` preserves **both** old bugs
+for v4's banked C probes. The first corrected-table-only cases were archived under
+`partial-tuned`; the authoritative matrix is restarted after this entropy fix.
+
+This investigation is necessary to preserve the banked TS floor while moving its
+work into C, rather than assuming nominally matching settings reproduce it. The
+entry remains unchanged until all eight exact floor comparisons succeed.
+
+### Banked floor now verified exactly
+
+After both port fixes, **all eight 64-link C floor streams are byte-identical to
+TS**, including every byte of each zlib wrapper, deflate stream and checksum.
+Combined C floor time was 7.585 s (isolated), versus 11.544 s measured TS CPU work.
+The old 256-link/1-pass small-stream probes also reproduce their banked C sizes
+under compatibility mode. Moving floor work into C is therefore now justified;
+the entry's baseline colour/filter/zlib candidate order remains unchanged.
+
+Added an optional C adaptive checkpoint: at small pass 3 / large pass 1, emit and
+retain the banked adaptive candidate using copied parse arrays; further fixed passes
+continue on the untouched original parse, reusing the existing matches. It preserves
+the floor without a second match search. Extra experiments at 64 links (small
+4/8/15, large 2/4) measure this option against the requested 128/256/512 matrix.
+This adds a possible configuration; it does not replace the requested sweep.
+
+Stage profiling attributes roughly 23.78 s of the 28 s baseline to zlib itself;
+filter construction is roughly 2.54 s. No speculative baseline pruning is retained.
+
+### Adaptive filter judged by real C output
+
+The existing per-row hybrid candidate was compressed with corrected C, not ranked
+by zlib. At 128 links / 2 passes / 400 bits, its IDAT sizes versus the same C
+configuration on the baseline-selected stream are:
+
+| ID | Main-stream C bytes | Adaptive C bytes | Adaptive difference |
+| --- | ---: | ---: | ---: |
+| i001 | 11,390 | 12,980 | +1,590 |
+| i002 | 48,062 | 54,278 | +6,216 |
+| i003 | 98,799 | 100,596 | +1,797 |
+| i004 | 103,279 | 108,979 | +5,700 |
+| i005 | 15,522 | 17,302 | +1,780 |
+| i006 | 169,767 | 171,065 | +1,298 |
+| i007 | 57,370 | 73,065 | +15,695 |
+| i008 | 23,006 | 25,994 | +2,988 |
+
+All 20 adaptive candidates round-trip, including: small 256/4 and 512/4,
+large 256/2. None beats the measured main-stream winner. Reject extra adaptive
+match/DP search; retain v4's cheap literal-only adaptive probe for compatibility.
+The actual comparison is against complete PNGs with identical form overhead.
+
+### Candidate entry integration (not yet accepted)
+
+Replaced the runtime TS floor with its byte-identical corrected C implementation;
+kept the original baseline search, colour forms, filter order and zlib strategies.
+The old C small-stream probe runs in explicit v4 compatibility mode. Every floor
+probe is inflated before publishing; every image's complete banked path finishes
+before optional tuning begins. Removed the unused TS deflate implementation.
+
+First full-run candidate: extra small-stream 512 links / 2 passes / 400-bit split,
+large streams retain 64-link / 1-pass floor. This is a conservative runtime trial;
+final settings still depend on the completed matrix and isolated measurements.
+Also testing alternate entropy-layout emission on the already computed floor parse
+(200/800/1600 bits) with no new match search or DP, to measure cheap large-stream gains.
+
+### First isolated full run: runtime rejection
+
+512-link / 2-pass / 400-bit extra search on small streams, with large streams at
+the banked floor: **47.64 s**, peak RSS **310,604 KiB (303.3 MiB)**. Complete PNGs
+beat v4 per image, but this configuration is **not accepted** because it exceeds
+45 seconds. Background matrix work was SIGSTOPed for this measurement, then resumed.
+
+Identified an exact baseline optimization missed by the earlier within-form probe:
+greyscale palette forms with luminance and RGB ordering are identical **across
+forms**. The encoder now skips a later form only when colour type, byte width,
+all sample bytes, palette bytes and transparency bytes exactly equal an earlier
+form. Such a candidate cannot win a strict tie. This preserves all distinct
+candidates and can avoid several expensive zlib calls; byte-equivalence is being
+checked against all eight original baseline and adaptive buffers before timing.
+
+Baseline de-duplication passed all eight exact original filtered/adaptive buffer
+and zlib-size comparisons. Further exact reuse shares filtered buffers and all
+three strategy results across forms with the same byte width and sample bytes,
+even when their PNG headers/palette overhead differ. Every distinct PNG form still
+receives its own size comparison in original order. This targets the grey identity
+palette/grey overlap as well as identical palette orderings. A second isolated
+full run will compare every final PNG byte with candidate 1, then measure time/RSS.
+
+Cheap alternate layout probes at 200/800/1600 bits produced no small-stream gain;
+800 saved only 2 bytes on i006, others unchanged. Reject this extra emission work
+unless final runtime has ample margin. It is currently disabled in the entry.
+
+### Runtime saving verified; feasible candidate established
+
+Candidate 2 retains 512-link / 2-pass / 400-bit small tuning and the large floor.
+All eight PNGs are **byte-identical** to candidate 1: official checker **742,929**,
+533,295 PNG bytes total, every image <=v4. Isolated full run: **43.54 s**, peak RSS
+**338,440 KiB (330.5 MiB)**. Exact baseline reuse saves **4.10 s** versus 47.64 s.
+This is now a feasible candidate, pending the required final official replays.
+
+Candidate 3 raises small-stream refinement to 4 passes to test the remaining
+1.46-second margin; any runtime over 45 seconds rejects it. Matrix timings that
+straddle a SIGSTOP are excluded as wall-time estimates; their external CPU counters
+and compression bytes remain valid. Final selection always uses isolated full runs.
+
+### Four-pass full-run candidate
+
+Candidate 3 (small 512/4/400, large banked floor) passed the standalone kit checker:
+**743,572**, 532,837 total PNG bytes, all eight images <=v4. Isolated full run:
+**44.03 s**, peak RSS **340,764 KiB (332.8 MiB)**. The extra two passes save 458
+bytes and add 643 points relative to candidate 2. This is the current feasible
+winner. Testing 8 passes once at full-entry scale before settling the final depth.
+
+### Completed corrected-engine tuning matrix
+
+All **36 configurations / 216 individual streams** round-trip. Each cell below is
+score-point gain against the v4 per-image floor for that class (its contribution
+to the full eight-image score), not a claim of feasible full-entry runtime. CPU
+seconds are external compressor-only measurements at 400 bits; interrupted wall
+timings are not used. Exact sizes, hashes and timings for every case are in
+`/tmp/png-r7/results/tuned-*.json` and `/tmp/png-r7/tuned.jsonl`.
+
+
+Small streams:
+
+| Links | Passes | 200-bit gain | 400-bit gain | 800-bit gain | C CPU s, 400 bits |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 2 | 1,092 | 1,230 | 911 | 3.391 |
+| 128 | 4 | 1,652 | 1,775 | 1,412 | 4.000 |
+| 128 | 8 | 1,984 | 2,125 | 1,788 | 6.066 |
+| 128 | 15 | 2,263 | 2,395 | 2,032 | 9.685 |
+| 256 | 2 | 2,156 | 2,488 | 1,930 | 4.069 |
+| 256 | 4 | 2,772 | 3,091 | 2,452 | 4.996 |
+| 256 | 8 | 3,131 | 3,427 | 2,791 | 6.972 |
+| 256 | 15 | 3,454 | 3,773 | 3,096 | 10.572 |
+| 512 | 2 | 4,860 | 5,236 | 4,688 | 6.317 |
+| 512 | 4 | 5,530 | 5,879 | 5,215 | 7.287 |
+| 512 | 8 | 5,842 | 6,216 | 5,520 | 9.508 |
+| 512 | 15 | 6,060 | 6,463 | 5,791 | 13.247 |
+
+Large streams:
+
+| Links | Passes | 200-bit gain | 400-bit gain | 800-bit gain | C CPU s, 400 bits |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 2 | 5,382 | 5,382 | 5,208 | 7.795 |
+| 128 | 4 | 7,024 | 7,024 | 6,872 | 10.499 |
+| 256 | 2 | 6,654 | 6,654 | 6,469 | 9.552 |
+| 256 | 4 | 8,270 | 8,270 | 8,100 | 12.545 |
+| 512 | 2 | 7,606 | 7,606 | 7,445 | 13.160 |
+| 512 | 4 | 9,163 | 9,163 | 8,983 | 16.609 |
+
+400 bits gives the strongest tested threshold at the highest scoring chain/depth
+for both classes. Large 8/15-pass settings were already excluded by the legacy
+400-bit runtime sweep (17–55 s for the large C class alone); the corrected large
+class therefore uses the requested smaller 2/4-pass matrix. Selecting the retained
+combination includes the full cost of preserving v4, rather than assuming the
+cached-stream timings are the whole entry.
+
+### Eight-pass runtime rejection; final depth refinement
+
+Candidate 4 (small 512/8/400) is exact and scores **743,909**, 532,474 total PNG
+bytes, but takes **45.90 s** (339,472 KiB peak RSS). Reject it under the 45 s cap.
+The requested matrix is complete. Testing intermediate 6-pass depth against the
+4-pass feasible winner; only a separately measured <=45 s configuration is eligible.
+A two-case ablation measures corrected 256/1 and 512/1 so the final log can separate
+port corrections, chain depth and DP refinement gains instead of attributing all
+the improvement to one lever.
+
+Candidate 5 (6 passes) scores **743,838**, 532,578 PNG bytes, but isolated runtime
+is **45.06 s** (353,608 KiB RSS). Reject it; the cap is not rounded upward.
+Testing 5 passes once; if it fails, retain the already verified 4-pass setting.
+
+### Implementation frozen for final verification
+
+Candidate 6 (5 passes) scores 743,755 / 532,679 PNG bytes, but measured **45.32 s**
+(337,216 KiB RSS); reject it as well. Restored candidate 3 exactly: **512 links /
+4 fixed DP passes / 400-bit gain for small**, **64 links / 1 fixed pass / 400-bit
+gain for large**, 128 KiB fixed-block targets, 2 MiB adaptive-block allowance.
+Retain exact floor probes: corrected 64/3 for small and 64/1 for large; legacy
+256/1 small C; literal-only large main/adaptive probes. No extra alternate-layout
+or matched adaptive-filter work is enabled. Implementation is frozen for the
+required two independent grade-local invocations.
+
+### Frozen configuration, bounds and per-lever attribution
+
+Small streams (<=1 MiB) compare the v4 floor with **512 links / 4 fixed DP passes**.
+Large streams (>1 MiB) retain the **64-link / 1-pass** floor; preserving the banked
+path plus any requested >=128-link large probe exceeds the available full-run
+allowance. The cheaper reused-match 64-link large 2-pass option also costs about
+2.7 extra CPU seconds, more than the 0.97 s remaining after small 512/4. Four-pass
+small refinement is the strongest complete configuration verified under 45 s;
+5, 6 and 8 passes all failed that cap. Threshold is **400 bits**, fixed targets
+131,072 bytes, entropy sampling 16,384 bytes, min segment 32,768 bytes, <=8 cuts,
+and adaptive refinement allowance 2,097,152 positions.
+
+The banked C probes remain in explicit compatibility mode. Every selected zlib
+stream is complete and inflated/byte-compared before publication. Later optional
+failures retain the published floor. Deterministic DP-position bounds per image:
+small <=11*n (floor 3+1 fixed passes, selected 4, three adaptive passes); large
+<=n+min(n,2097152). Hash-chain bounds are <=832*n small and <=64*n large across
+all matched probes. The normal graph has <=145 edges/position; legacy <=133.
+Literal-only compatibility probes add bounded linear emission, no match search.
+No time budget, random source, image-ID lookup, external cache or saved practice
+answer is used by the entry.
+
+Cached ablations use the exact manifest formula and per-image v4 floor. The
+following rounded stepwise deltas sum to the final official-score expectation;
+only the final configuration is subjected to both official grading invocations.
+
+| Lever | Score after lever | Increment |
+| --- | ---: | ---: |
+| Banked v4 | 737,693 | — |
+| Correct both C port bugs, same small 256-link / 1-pass probe | 739,309 | +1,616 |
+| Increase small chain from 256 to 512, still 1 pass | 742,032 | +2,723 |
+| Increase small fixed DP passes from 1 to 4 | 743,572 | +1,540 |
+| Split threshold selection (retain 400) | 743,572 | 0 |
+| Extra matched adaptive-filter candidate (rejected) | 743,572 | 0 |
+| Zopfli (no eligible <=512 KiB practice streams) | 743,572 | 0 |
+
+Moving the exact TS floor into C, heap Huffman construction, and exact baseline
+reuse change runtime rather than compression score. Same-output full-run baseline
+reuse measured 47.64 ->43.54 s at the 2-pass point. The final four-pass measurement
+is 44.03 s, peak 340,764 KiB (332.8 MiB), using local Node v24.22.1. This is a
+single-entry measurement, not the wall time of a grading invocation with replay.
+
+### Final per-image results (confirmed by both official replays)
+
+| ID | v4 PNG bytes | Selected PNG bytes | Saved bytes | Points |
+| --- | ---: | ---: | ---: | ---: |
+| i001 | 11,582 | 11,464 | 118 | 769.155 |
+| i002 | 48,648 | 48,648 | 0 | 744.331 |
+| i003 | 101,213 | 101,213 | 0 | 707.936 |
+| i004 | 103,414 | 101,899 | 1,515 | 718.673 |
+| i005 | 15,346 | 14,898 | 448 | 801.314 |
+| i006 | 173,879 | 173,879 | 0 | 707.739 |
+| i007 | 58,150 | 58,150 | 0 | 730.286 |
+| i008 | 23,333 | 22,686 | 647 | 769.143 |
+| **Total** | **535,565** | **532,837** | **2,728** | |
+
+### Official verification, first invocation
+
+`grade-local --driver process --worktree --save /tmp/png-r7/grade-1 --json`:
+**743,572**, answered **8/8**, passed **true**, **l1.reproduced: true**.
+Action-log SHA-256: `0bf0ed355ae759907212084dbccb9fb289179f3181ab01f3ebbeab140e6f5c80`.
+The second independent invocation follows with the same frozen implementation.
+
+### Final official replay verification and artifact audit
+
+Both independent invocations used the read-only kit, process driver and worktree:
+
+```sh
+node ../png-squeeze-01-run-20261127-kit/cli/makefun.mjs grade-local --kit ../png-squeeze-01-run-20261127-kit --bot . --driver process --worktree --save /tmp/png-r7/grade-1 --json
+node ../png-squeeze-01-run-20261127-kit/cli/makefun.mjs grade-local --kit ../png-squeeze-01-run-20261127-kit --bot . --driver process --worktree --save /tmp/png-r7/grade-2 --json
+```
+
+| Grade invocation | Score | Answered | Passed | l1.reproduced |
+| --- | ---: | ---: | --- | --- |
+| 1 | 743,572 | 8/8 | true | true |
+| 2 | 743,572 | 8/8 | true | true |
+
+The two complete action logs are byte-identical. All eight sizes and SHA-256 hashes
+also match the separately timed four-pass output, and each size is <=v4. Each
+invocation contains its own live execution and replay: four byte-identical full
+entry executions, plus the standalone timed run. Only documentation changed between
+these two invocations; implementation files stayed frozen.
+
+Shared action-log SHA-256: `0bf0ed355ae759907212084dbccb9fb289179f3181ab01f3ebbeab140e6f5c80`.
+
+Final no-clock grep over `main.ts`, `engine-wasm.ts`, and `forge/engine.c` returned
+zero matches for `Date|performance|hrtime|uptime|setTimeout|setInterval|clock_gettime|
+clock_time_get|timeOrigin|Temporal`. The WASM module has **zero imports**, so it
+cannot call host clock, random, environment or filesystem APIs. External benchmark
+wrappers alone measure time. Local runtime used Node v24.22.1; the CLI reports a
+server harness version mismatch. No server/container timing claim is made.
+
+Final byte sizes: WASM **87,718**, embedded TS **117,000**; tracked entry payload
+**192,617**, whole entry **354,152 including .git**, both below 1,048,576. Detailed
+benchmarks, raw streams and grade artifacts stay under `/tmp/png-r7`; C source and
+rebuild script stay in the sibling `forge/engine.c` and `forge/build-engine.sh`.
+The working two-stage rebuild uses clang-18 `--target=wasm32-wasi -O3 -msimd128`,
+then wasm-ld-18 with the WASI reactor CRT, libc/libm and explicit ABI exports;
+the script is the exact recipe for the embedded module.
+
+Final hashes:
+
+- main.ts: `6ad779e7d8112361414807bfb2ee1fcf5cd8097720aa097b8bfbd2b7c7478d42`
+- engine-wasm.ts: `993ce87d3cfee37ef15148a28d251b108ed4ce2c8aecb6c7fc399395590a20e4`
+- forge/engine.c: `4944cd7c4623496b07178d30956b51afd908a85bfd5705d59382af2ca82b3f45`
+
+`git diff --check` passed. Git HEAD remains `18b9b25`; only main.ts, engine-wasm.ts
+and BUILDLOG.md changed inside the entry. **No commit and no submission were made.**
