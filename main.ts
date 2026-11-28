@@ -13,6 +13,7 @@ import {
   deflateSync, inflateSync, constants as Z
 }
 from 'node:zlib';
+import { ENGINE_WASM_BASE64 } from './engine-wasm.ts';
 // Work limits depend only on filtered input bytes, never elapsed execution time.
 const CHAIN_LIMIT=64;
 const BLOCK_SIZE=131072;
@@ -284,14 +285,14 @@ function formsFor(rgba,w,h){
 // using either signed residual magnitude or the number of distinct byte pairs.
 function makeFiltered(form,w,h,choice){
   const {samples,bpp}=form,stride=w*bpp,raw=new Uint8Array(h*(stride+1));
-  const adaptive=choice==='adaptive',paired=adaptive?new Uint8Array(raw.length):null;
+  const adaptive=choice==='adaptive',paired=adaptive?new Uint8Array(raw.length):null,hybrid=adaptive?new Uint8Array(raw.length):null;
   const tmp=Array.from({length:5},()=>new Uint8Array(stride));
   const pairSeen=new Uint32Array(65536);
   let prev=null,stamp=0;
   for(let y=0;y<h;y++){
     const cur=samples.subarray(y*stride,(y+1)*stride),off=y*(stride+1);
     if(adaptive||choice==='minsum'||choice==='pairs'){
-      let best=Infinity,bestPair=Infinity,type=0,pairType=0;
+      let best=Infinity,bestPair=Infinity,bestHybrid=Infinity,type=0,pairType=0,hybridType=0;
       for(let t=0;t<5;t++){
         const out=tmp[t];
         for(let i=0;i<stride;i++){
@@ -313,9 +314,10 @@ function makeFiltered(form,w,h,choice){
         const cost=choice==='pairs'?pairs:sum;
         if(cost<best){best=cost;type=t;}
         if(adaptive&&pairs<bestPair){bestPair=pairs;pairType=t;}
+        if(adaptive&&sum+16*pairs<bestHybrid){bestHybrid=sum+16*pairs;hybridType=t;}
       }
       raw[off]=type;raw.set(tmp[type],off+1);
-      if(adaptive){paired[off]=pairType;paired.set(tmp[pairType],off+1);}
+      if(adaptive){paired[off]=pairType;paired.set(tmp[pairType],off+1);hybrid[off]=hybridType;hybrid.set(tmp[hybridType],off+1);}
     }else{
       const type=choice,out=raw.subarray(off+1,off+1+stride);
       for(let i=0;i<stride;i++){
@@ -327,7 +329,25 @@ function makeFiltered(form,w,h,choice){
     }
     prev=cur;
   }
-  return adaptive?[raw,paired]:raw;
+  return adaptive?[raw,paired,hybrid]:raw;
+}
+async function createCEngine(){
+  const wasi={};
+  for(const name of ['fd_write','fd_read','fd_close','fd_seek','fd_fdstat_get','path_open','environ_get','environ_sizes_get','args_get','args_sizes_get','random_get','sched_yield','poll_oneoff','fd_prestat_get','fd_prestat_dir_name'])wasi[name]=()=>0;
+  wasi.proc_exit=code=>{throw Error(`WASI exit ${code}`);};
+  const {instance}=await WebAssembly.instantiate(Buffer.from(ENGINE_WASM_BASE64,'base64'),{wasi_snapshot_preview1:wasi});
+  const ex=instance.exports;ex._initialize?.();
+  return function compressC(raw,chain,passes,blockSize,adaptiveBudget,split){
+    const ptr=ex.malloc(raw.length);if(!ptr)throw Error('WASM allocation failed');
+    try{
+      new Uint8Array(ex.memory.buffer).set(raw,ptr);
+      const n=ex.ce_compress(ptr,raw.length,chain,passes,blockSize,adaptiveBudget,split);
+      if(n<0)throw Error('WASM compression failed');
+      const at=ex.ce_out_ptr(),z=Buffer.from(new Uint8Array(ex.memory.buffer).subarray(at,at+n));
+      if(!inflateSync(z).equals(Buffer.from(raw)))throw Error('WASM round-trip failed');
+      return z;
+    }finally{ex.ce_reset();ex.free(ptr);}
+  };
 }
 // Candidate zlib encoders. Actual compressed length, including palette chunks,
 // decides the winner rather than a proxy estimate.
@@ -347,23 +367,25 @@ function encode(rgba,w,h){
     const choices=f.ct===3?[0,'minsum','pairs']:[0,1,2,4,'minsum','pairs'];
     // The two adaptive heuristics use exactly the same five residual rows.
     // Share their calculation while retaining the original candidate/tie order.
-    let adaptive=null;
+    let adaptive=null,hybrid=null,formBest=null;
     for(const choice of choices){
-      if(choice==='minsum')adaptive=makeFiltered(f,w,h,'adaptive');
+      if(choice==='minsum'){adaptive=makeFiltered(f,w,h,'adaptive');hybrid=adaptive[2];}
       const raw=choice==='minsum'?adaptive[0]:choice==='pairs'?adaptive[1]:makeFiltered(f,w,h,choice);
       for(const opts of DEFLATE_OPTS){
         const z=deflateSync(raw,opts);
         const size=z.length+(f.plte?f.plte.length+12:0)+(f.trns?f.trns.length+12:0);
-        if(!best||size<best.size)best={
+        if(!formBest||size<formBest.size)formBest={
           size,z,raw,form:f,choice,opt:opts,ct:f.ct
         }
         ;
       }
     }
+    formBest.adaptiveRaw=hybrid;
+    if(!best||formBest.size<best.size)best=formBest;
   }
   const raw=best.raw;
   if(!inflateSync(best.z).equals(Buffer.from(raw)))throw Error('zlib round-trip failed');
-  return {raw,z:best.z,ct:best.form.ct,plte:best.form.plte,trns:best.form.trns,w,h};
+  return {raw,z:best.z,ct:best.form.ct,plte:best.form.plte,trns:best.form.trns,adaptiveRaw:best.adaptiveRaw,w,h};
 }
 // RFC 1951 tables. All bit codes are emitted least significant bit first.
 const LEN_BASE=[3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258];
@@ -626,8 +648,8 @@ for(const id of readdirSync(I).sort()){
 // RGB/RGBA images first, largest existing streams first within each group.
 candidates.sort((a,b)=>Number(b.ct===2||b.ct===6)-Number(a.ct===2||a.ct===6)||b.z.length-a.z.length||(a.id<b.id?-1:a.id>b.id?1:0));
 for(const c of candidates){
+  let bestSize=c.z.length;
   try{
-    let bestSize=c.z.length;
     customDeflate(c.raw,BLOCK_SIZE,CHAIN_LIMIT,c.raw.length<=FULL_REFINEMENT_BYTES?c.raw.length:LARGE_REFINEMENT_BYTES,z=>{
       // Publish only complete, inflate-verified strict improvements. Later work
       // cannot discard an already completed banked or round-5 candidate.
@@ -639,5 +661,31 @@ for(const c of candidates){
     });
   }catch(err){
     // Retain the smallest complete answer already published for this image.
+  }finally{
+    c.floorSize=bestSize;
+  }
+}
+
+// Compare the retained TS winner and a per-row blend of signed residual
+// magnitude with adjacent-pair diversity. Small streams get deeper C search.
+const compressC=await createCEngine();
+for(const c of candidates){
+  try{
+    const overhead=(c.plte?c.plte.length+12:0)+(c.trns?c.trns.length+12:0);
+    let bestSize=(c.floorSize??c.z.length)+overhead,bestPng=null;
+    const small=c.raw.length<=1048576;
+    const adaptiveRaw=c.adaptiveRaw;if(!adaptiveRaw)throw Error('adaptive filter candidate missing');
+    const probes=[
+      {raw:c.raw,chain:small?256:0,passes:1,block:131072,budget:small?2097152:0,split:small?1:0},
+      {raw:adaptiveRaw,chain:0,passes:1,block:262144,budget:0,split:0}
+    ];
+    for(const q of probes){
+      const z=compressC(q.raw,q.chain,q.passes,q.block,q.budget,q.split);
+      const size=z.length+overhead;
+      if(size<bestSize){bestSize=size;bestPng=makePng(c.w,c.h,c.ct,z,c.plte,c.trns);}
+    }
+    if(bestPng)writeFileSync(join(O,c.id,'image.png'),bestPng);
+  }catch(err){
+    // An incomplete or invalid C candidate leaves the verified TS floor intact.
   }
 }

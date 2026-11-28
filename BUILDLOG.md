@@ -274,3 +274,13 @@ $ grep -nE 'Date|performance|hrtime|uptime|setTimeout|setInterval|clock_gettime|
 Final `main.ts` SHA-256: `87a4086387d41aacd88eb166bc2adac6e3c05f38589df3b7221970022917cc80`.
 
 Experiments, cached candidate streams, test scripts, timing records and grade artifacts remain outside the repository under `/tmp/png-r5`. The kit was read only and unchanged. Local testing used **Node v24.22.1**, not a Node 22 grading container; the CLI reports the same harness-version caveat as prior rounds. Only `main.ts` and `BUILDLOG.md` were changed in the entry. **No commit and no submission were made.**
+
+## Round 6 — C/WASM engine port (recovered and verified by the orchestrator)
+
+The C port of the round-5 engine was completed (forge/engine.c, 83,790-byte engine.wasm,
+embedded base64 in engine-wasm.ts, 111,760 bytes; whole repo 173,509 bytes). The Codex
+session died on a relay disconnect during its verification phase, before writing this
+section; the orchestrator recovered the on-disk state and verified it directly:
+grade-local twice, both **737,693** (i004 709.534, i005 785.316, others at round-5 sizes),
+8/8 passed, l1.reproduced true both times, zero clock APIs in main.ts / engine-wasm.ts.
+Gain vs round 5: +2,442. Submitted as v4.
