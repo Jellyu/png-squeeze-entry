@@ -16,7 +16,8 @@ from 'node:zlib';
 // Work limits depend only on filtered input bytes, never elapsed execution time.
 const CHAIN_LIMIT=64;
 const BLOCK_SIZE=131072;
-// Streams above 1 MiB get one DP pass; smaller streams get two.
+// Streams above 1 MiB get one fixed-block DP pass; smaller streams get three.
+// One additional adaptive-block pass visits at most 2 MiB per stream.
 const FULL_REFINEMENT_BYTES=1048576;
 const LARGE_REFINEMENT_BYTES=0;
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
@@ -493,7 +494,7 @@ function findMatches(raw,chainLimit=CHAIN_LIMIT){
 }
 const PARSE_LENGTHS=[];
 for(let l=3;l<=258;l++)if(l<=18||l===258||LS[l]!==LS[l+1])PARSE_LENGTHS.push(l);
-function optimalParse(raw,matches,blockSize=BLOCK_SIZE,refinementBytes=raw.length<=FULL_REFINEMENT_BYTES?raw.length:LARGE_REFINEMENT_BYTES,onParse=null){
+function optimalParse(raw,matches,blockSize=BLOCK_SIZE,refinementBytes=raw.length<=FULL_REFINEMENT_BYTES?raw.length:LARGE_REFINEMENT_BYTES,onParse=null,passes=raw.length<=FULL_REFINEMENT_BYTES?3:1,extraBytes=2097152){
   const n=raw.length,lens=new Uint16Array(n),dists=new Uint16Array(n),cost=new Float64Array(n+1),{ml,md}=matches,blocks=[];
   // Seed the model with a longest-match parse, including all literal symbols with pseudocounts.
   for(let p=0;p<n;){let l=0,d=0;for(let k=0;k<4;k++)if(ml[p*4+k]>l){l=ml[p*4+k];d=md[p*4+k];}lens[p]=l;dists[p]=d;p+=l||1;}
@@ -501,12 +502,8 @@ function optimalParse(raw,matches,blockSize=BLOCK_SIZE,refinementBytes=raw.lengt
     let p=start;while(p<end)p+=lens[p]||1;end=Math.min(p,n);blocks.push([start,end]);start=end;
   }
   if(!blocks.length)blocks.push([0,0]);
-  // First pass visits n positions. Refinement visits only complete blocks fitting
-  // min(n, refinementBytes), hence at most n + min(n, refinementBytes) total.
-  for(let it=0;it<2;it++){
-    if(it===1&&blocks[0][1]>refinementBytes)break;
-    for(const [start,end] of blocks){
-      if(it===1&&end>Math.min(n,refinementBytes))break;
+  const cuts=entropyCuts(raw,lens,dists);
+  function parseBlock(start,end){
       const {lf,df}=tokenStats(raw,start,end,lens,dists),lc=new Float64Array(286),dc=new Float64Array(30),lengthCost=new Float64Array(259);
       let lt=0,dt=0;for(const f of lf)lt+=f;for(const f of df)dt+=f;
       for(let s=0;s<286;s++)lc[s]=Math.log2(lt+286)-Math.log2(lf[s]+1);
@@ -538,8 +535,23 @@ function optimalParse(raw,matches,blockSize=BLOCK_SIZE,refinementBytes=raw.lengt
         }
         cost[p]=best;lens[p]=bl;dists[p]=bd;
       }
+  }
+  // Fixed-block passes preserve the banked first and second candidates.
+  // Only complete adaptive blocks fitting the remaining work budget are refined.
+  for(let it=0;it<passes;it++){
+    if(it>=1&&blocks[0][1]>refinementBytes)break;
+    for(const [start,end] of blocks){
+      if(it>=1&&end>Math.min(n,refinementBytes))break;
+      parseBlock(start,end);
     }
-    if(onParse)onParse({lens,dists,blocks});
+    if(onParse)onParse({lens,dists,blocks,cuts});
+  }
+  if(extraBytes){
+    const adaptive=reblock(raw,{lens,dists,blocks},cuts);
+    let remaining=extraBytes;
+    for(const [start,end] of adaptive.blocks)if(end-start<=remaining){parseBlock(start,end);remaining-=end-start;}
+    if(onParse)onParse({...adaptive,cuts});
+    return adaptive;
   }
   return {lens,dists,blocks};
 }
@@ -553,16 +565,49 @@ function writeParsed(raw,parsed){
   if(!Buffer.from(raw.buffer,raw.byteOffset,raw.byteLength).equals(check))throw Error('custom deflate round-trip failed');
   return z;
 }
-function customDeflate(raw,blockSize=BLOCK_SIZE,chain=CHAIN_LIMIT,refinementBytes=raw.length<=FULL_REFINEMENT_BYTES?raw.length:LARGE_REFINEMENT_BYTES){
+function customDeflate(raw,blockSize=BLOCK_SIZE,chain=CHAIN_LIMIT,refinementBytes=raw.length<=FULL_REFINEMENT_BYTES?raw.length:LARGE_REFINEMENT_BYTES,onBest=null){
   const matches=findMatches(raw,chain);
   let best=null;
   optimalParse(raw,matches,blockSize,refinementBytes,parsed=>{
-    const z=writeParsed(raw,parsed);if(!best||z.length<best.length)best=z;
+    const z=writeParsed(raw,parsed);if(!best||z.length<best.length){best=z;if(onBest)onBest(best);}
+    const split=writeParsed(raw,reblock(raw,parsed,parsed.cuts));
+    if(split.length<best.length){best=split;if(onBest)onBest(best);}
   });
   return best;
 }
 
-// Finish and write every round-1 answer before spending any time on custom deflate.
+// Find at most eight entropy shifts in the greedy seed token stream.
+function entropyCuts(raw,lens,dists){
+  const step=16384,points=[0],hist=[new Uint32Array(316)];
+  let freq=new Uint32Array(316),next=step;
+  for(let p=0;p<raw.length;){
+    const l=lens[p];if(l>=3){freq[LS[l]]++;freq[286+DC[dists[p]]]++;p+=l;}else{freq[raw[p]]++;p++;}
+    if(p>=next&&p<raw.length){points.push(p);hist.push(freq.slice());next=p+step;}
+  }
+  points.push(raw.length);hist.push(freq.slice());
+  function entropy(a,b){let l=0,d=0,sum=0;for(let s=0;s<316;s++){const f=hist[b][s]-hist[a][s];if(f){sum-=f*Math.log2(f);if(s<286)l+=f;else d+=f;}}return sum+(l?l*Math.log2(l):0)+(d?d*Math.log2(d):0);}
+  const segments=[{a:0,b:points.length-1}],cuts=[];
+  for(let k=0;k<8;k++){
+    let gain=400,chosen=null;
+    for(const seg of segments){
+      if(seg.checked)continue;
+      const before=entropy(seg.a,seg.b);let local=400,at=-1;
+      for(let j=seg.a+1;j<seg.b;j++)if(points[j]-points[seg.a]>=32768&&points[seg.b]-points[j]>=32768){const g=before-entropy(seg.a,j)-entropy(j,seg.b);if(g>local){local=g;at=j;}}
+      seg.checked=true;seg.gain=local;seg.at=at;
+    }
+    for(const seg of segments)if(seg.at>=0&&seg.gain>gain){gain=seg.gain;chosen=seg;}
+    if(!chosen)break;
+    cuts.push(points[chosen.at]);segments.splice(segments.indexOf(chosen),1,{a:chosen.a,b:chosen.at},{a:chosen.at,b:chosen.b});
+  }
+  return cuts.sort((a,b)=>a-b);
+}
+function reblock(raw,parsed,cuts){
+  const blocks=[];let start=0,p=0;
+  for(const target of cuts){while(p<target)p+=parsed.lens[p]||1;if(p-start>=32768&&raw.length-p>=32768){blocks.push([start,p]);start=p;}}
+  blocks.push([start,raw.length]);return {...parsed,blocks};
+}
+
+// Finish and write every round-1 answer before custom work.
 const candidates=[];
 for(const id of readdirSync(I).sort()){
   const src=readFileSync(join(I,id,'image.png'));
@@ -582,11 +627,17 @@ for(const id of readdirSync(I).sort()){
 candidates.sort((a,b)=>Number(b.ct===2||b.ct===6)-Number(a.ct===2||a.ct===6)||b.z.length-a.z.length||(a.id<b.id?-1:a.id>b.id?1:0));
 for(const c of candidates){
   try{
-    const z=customDeflate(c.raw);
-    if(z&&z.length<c.z.length){
-      writeFileSync(join(O,c.id,'image.png'),makePng(c.w,c.h,c.ct,z,c.plte,c.trns));
-    }
+    let bestSize=c.z.length;
+    customDeflate(c.raw,BLOCK_SIZE,CHAIN_LIMIT,c.raw.length<=FULL_REFINEMENT_BYTES?c.raw.length:LARGE_REFINEMENT_BYTES,z=>{
+      // Publish only complete, inflate-verified strict improvements. Later work
+      // cannot discard an already completed banked or round-5 candidate.
+      if(z.length<bestSize){
+        const png=makePng(c.w,c.h,c.ct,z,c.plte,c.trns);
+        writeFileSync(join(O,c.id,'image.png'),png);
+        bestSize=z.length;
+      }
+    });
   }catch(err){
-    // The already-written round-1 answer is retained on loss or any error.
+    // Retain the smallest complete answer already published for this image.
   }
 }

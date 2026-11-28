@@ -198,3 +198,79 @@ IDAT values include the zlib wrapper; PNG sizes include palette and chunk overhe
 | Total | | 16,594,560 | 560,921 | 542,427 | 534,956 | 543,036 | |
 
 Final PNGs save **18,494 bytes** versus the unchanged 561,530-byte baseline, at an 8,080-byte cost versus round 3. Only `main.ts` and `BUILDLOG.md` were edited in the entry for this round. **No commit and no submission were made.**
+
+## Round 5 — entropy blocks and bounded extra refinement
+
+Retained **735,251**, up **8,621 points** from the banked round-4 score of 726,630. Every practice image is strictly smaller than its round-4 output. Total PNG size is **536,471 bytes**, saving **6,565 bytes (1.21%)** versus round 4. The final single-entry execution took **38.127 s**, peak RSS **349,412 KiB (341.2 MiB)**, below the requested 40 s / 400 MiB limits. This improves the banked entry but remains below the reported approximately 803k prize range.
+
+### Lever measurements and decisions
+
+Cached-input measurements use all eight exact practice filtered streams. Times in this table are custom-engine work only, excluding the unchanged colour/filter/zlib baseline search; the retained configuration also has the full-entry measurement above and official grading below. Scores for ablations use the kit manifest's exact size formula, including PNG/palette/transparency overhead and a per-image banked floor.
+
+| Lever / ablation | Score | Delta vs round 4 | Custom-only time | Decision |
+| --- | ---: | ---: | ---: | --- |
+| Custom-judge the top three distinct zlib-ranked colour/filter streams per image | 726,691 | +61 | 26.281 s | Reject: only 11 bytes saved (7 on i001, 4 on i005), at excessive runtime cost |
+| Entropy reblocking, original two/one fixed-block passes | 730,573 | +3,943 | 9.940 s | Keep: every image improves; reuse existing matches and parses |
+| Third fixed-block DP pass only for streams <=1 MiB, no adaptive output | 727,724 | +1,094 | 10.622 s | Keep, with final combined gain assessed separately below |
+| 8 KiB entropy sampling plus third pass, without adaptive-block DP | 731,268 | +4,638 | 10.897 s | Retain the 16 KiB sampling grid instead, with bounded adaptive-block refinement |
+| Entropy blocks + third pass + at most 512 KiB adaptive DP per stream | 732,047 | +5,417 | 9.545 s | Full-entry test: 37.175 s, 345.5 MiB RSS; widen deterministic allowance |
+| Same, at most 1 MiB adaptive DP per stream | 734,745 | +8,115 | 9.985 s | Superseded by 2 MiB allowance |
+| **Same, at most 2 MiB adaptive DP per stream** | **735,251** | **+8,621** | **10.573 s** | **Retain; full entry 38.127 s, 341.2 MiB RSS** |
+| Final entropy + 2 MiB adaptive DP, third fixed-block pass disabled | 734,853 | +8,223 | 10.110 s | Ablation: third pass adds **398 points** in the final combination |
+| Alternate 80-link / 512 KiB second-pass point | — | — | — | Not tried: only 1.873 s measured full-entry headroom remains. Preserving the banked per-image floor would require retaining/comparing the 64-link result as well |
+
+The isolated third-pass and entropy gains overlap: the final attributable decomposition is **+8,223 from entropy layout/refinement, then +398 from the third pass = +8,621**. The match table, DP arrays and entropy model are reused; extracting the common block parser also changed V8 performance, so custom-only times are directional, not additive full-entry predictions. No image-ID-specific choice, precomputed practice answer, or external cache is used by the entry.
+
+### Retained implementation and deterministic bounds
+
+- The original colour models, filter candidate order, zlib strategies, strict ties and baseline bytes are unchanged. Complete baseline PNGs for every image are on disk before custom compression starts. The top-three custom-judged search is an experiment only, not present in the retained entry.
+- Match finding remains **64 hash-chain links per position**, **32,768-byte history**, **65,536 hash heads**, maximum match length **258**, and at most **four match candidates per position**. The fixed-block targets remain **131,072 bytes**, advanced to a greedy seed-token boundary (at most 131,329 bytes).
+- Entropy detection uses the greedy seed parse's **286 literal/length + 30 distance counts**. Prefix histograms are recorded at token boundaries at least **16,384 bytes** apart. A deterministic greedy split search retains at most **eight cuts**, each with more than **400 estimated bits** of entropy gain and **32,768 bytes minimum on each side**. Segment scores are cached after inspection. There are at most `floor(n / 16384) + 2` prefix histograms, at most 15 segment searches, and at most eight chosen splits; no unbounded convergence loop exists.
+- Each completed fixed-block parse is emitted both with its fixed layout and with entropy cuts advanced to that parse's token boundaries. The adaptive layout has at most **nine blocks**, with minimum **32 KiB** blocks (except an entire stream shorter than that). Snapping can reject a cut; it never cuts a match. Huffman trees are recomputed for each emitted block and history is retained across blocks. The smaller complete stream is retained.
+- Fixed-block DP performs **three passes when `n <= 1,048,576`**, otherwise **one**. It preserves the exact first/second-pass banked candidates before attempting new work. One additional adaptive-block pass scans complete blocks in stream order, visiting a block only when its full length fits the remaining **2,097,152-position allowance**. Larger blocks are skipped. Total DP-position bound is therefore **`3*n + min(n, 2097152)` for small streams**, or **`n + min(n, 2097152)` for larger streams**; the former simplifies to `4*n`. Each position retains the original bound of **145 candidate edges**, including duplicates. No work bound depends on an image ID or execution speed.
+- At most **eight complete zlib candidates** are emitted/verified per small stream and **four** per large stream (fixed and adaptive layouts after each fixed pass, plus adaptive refinement and its snapped layout). Every emitted candidate is inflated and compared byte for byte before selection. Equal or larger candidates never replace a winner.
+- Completed, verified strict improvements are now published immediately to that image. An exception in later optional emission/refinement retains the smallest complete answer already published, including the original banked candidate. No incomplete stream is published. The unchanged first/second fixed candidates are explicitly compared byte for byte with all eight banked round-4 IDATs in the external verification script.
+
+### Final per-instance results
+
+| ID | Round-4 PNG bytes | Round-5 PNG bytes | Saved bytes | Official points |
+| --- | ---: | ---: | ---: | ---: |
+| i001 | 11,808 | 11,582 | 226 | 763.348 |
+| i002 | 49,498 | 48,648 | 850 | 744.331 |
+| i003 | 102,038 | 101,213 | 825 | 707.936 |
+| i004 | 105,072 | 103,846 | 1,226 | 706.928 |
+| i005 | 16,051 | 15,820 | 231 | 768.390 |
+| i006 | 175,517 | 173,879 | 1,638 | 707.739 |
+| i007 | 59,398 | 58,150 | 1,248 | 730.286 |
+| i008 | 23,654 | 23,333 | 321 | 753.053 |
+| **Total** | **543,036** | **536,471** | **6,565** | |
+
+### Verification
+
+- Passed **160 compressor round trips**, including empty/short, random, repeated/skewed data, 32 KiB history and 65,535/65,536 and 131,072/131,073 boundaries; **100 length-limited Huffman/Kraft checks**; 1 MiB minus one/exact/plus one pass-count and inflate checks; and an injected optional-stage exception confirming that a previously verified callback result remains available.
+- For all eight practice images: original banked fixed-pass IDAT is byte-identical; final IDAT inflates to the exact cached filtered bytes; decoding the final PNG yields exactly the supplied RGBA pixels, including transparent RGB; final size is strictly below its banked size.
+- Both official grade commands use the read-only kit, process driver, and final worktree:
+
+```sh
+node ../png-squeeze-01-run-20261127-kit/cli/makefun.mjs grade-local --kit ../png-squeeze-01-run-20261127-kit --bot . --driver process --worktree --save /tmp/png-r5/grade-1 --json
+node ../png-squeeze-01-run-20261127-kit/cli/makefun.mjs grade-local --kit ../png-squeeze-01-run-20261127-kit --bot . --driver process --worktree --save /tmp/png-r5/grade-2 --json
+```
+
+| Grade invocation | Score | Answered | Passed | l1.reproduced |
+| --- | ---: | ---: | --- | --- |
+| 1 | 735,251 | 8/8 | true | true |
+| 2 | 735,251 | 8/8 | true | true |
+
+Both complete action logs are byte-identical; their SHA-256 is `f40b436b5f798e29cbba3cc607417e1a66695d76b996d1fd07a5d47b093d94fe`. Every PNG SHA-256 and size also matches the separately timed final run. Each grade invocation includes its own live execution and replay, so these are four successful byte-identical entry executions in addition to the timed run. The reported 38.127 s is a single-entry runtime, not the duration of a whole grade invocation.
+
+Final clock/timer audit against the retained entry:
+
+```text
+$ grep -nE 'Date|performance|hrtime|uptime|setTimeout|setInterval|clock_gettime|timeOrigin|Temporal' main.ts
+```
+
+**Output: empty; zero matches (grep exit status 1).** No clock API, timer-based cutoff, or nondeterministic work budget was introduced. Timing is performed only by external benchmark wrappers under `/tmp`, never by the entry.
+
+Final `main.ts` SHA-256: `87a4086387d41aacd88eb166bc2adac6e3c05f38589df3b7221970022917cc80`.
+
+Experiments, cached candidate streams, test scripts, timing records and grade artifacts remain outside the repository under `/tmp/png-r5`. The kit was read only and unchanged. Local testing used **Node v24.22.1**, not a Node 22 grading container; the CLI reports the same harness-version caveat as prior rounds. Only `main.ts` and `BUILDLOG.md` were changed in the entry. **No commit and no submission were made.**
