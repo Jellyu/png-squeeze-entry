@@ -14,12 +14,13 @@ import {
 }
 from 'node:zlib';
 import { ENGINE_WASM_BASE64 } from './engine-wasm.ts';
-// All work bounds depend only on the filtered byte count.
+// Deterministic work is bounded by the filtered byte count.
 const BLOCK_SIZE=131072;
 const FULL_REFINEMENT_BYTES=1048576;
 const ADAPTIVE_BUDGET=2097152;
 const SMALL_CHAIN=512,SMALL_PASSES=4,SMALL_SPLIT=400;
 const LARGE_PASSES=1;
+const REGION_PASSES=11;
 const SMALL_LAYOUT=0,LARGE_LAYOUT=0;
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
@@ -337,7 +338,9 @@ async function createCEngine(){
   wasi.proc_exit=code=>{throw Error(`WASI exit ${code}`);};
   const {instance}=await WebAssembly.instantiate(Buffer.from(ENGINE_WASM_BASE64,'base64'),{wasi_snapshot_preview1:wasi});
   const ex=instance.exports;ex._initialize?.();
-  return function compressC(raw,chain,passes,blockSize,adaptiveBudget,split,legacy=false,floorPasses=0,layoutThreshold=0){
+  return function compressC(raw,chain,passes,blockSize,adaptiveBudget,split,legacy=false,floorPasses=0,layoutThreshold=0,adaptiveOrder=0,adaptivePasses=1){
+    ex.ce_set_adaptive_order(adaptiveOrder);
+    ex.ce_set_adaptive_passes(adaptivePasses);
     ex.ce_set_legacy_mode(legacy?1:0);
     ex.ce_set_floor_passes(floorPasses);
     ex.ce_set_layout_threshold(layoutThreshold);
@@ -397,7 +400,7 @@ function encode(rgba,w,h){
   }
   const raw=best.raw;
   if(!inflateSync(best.z).equals(Buffer.from(raw)))throw Error('zlib round-trip failed');
-  return {raw,z:best.z,ct:best.form.ct,plte:best.form.plte,trns:best.form.trns,adaptiveRaw:best.adaptiveRaw,w,h};
+  return {raw,unfiltered:best.choice===0,z:best.z,ct:best.form.ct,plte:best.form.plte,trns:best.form.trns,adaptiveRaw:best.adaptiveRaw,w,h};
 }
 // Finish and write every round-1 answer before custom work.
 const candidates=[];
@@ -430,18 +433,18 @@ function publish(c,z){
 for(const c of candidates){
   c.floorSize=c.z.length;
   const small=c.raw.length<=FULL_REFINEMENT_BYTES;
-  const probes=[
-    {raw:c.raw,chain:64,passes:small?3:LARGE_PASSES,block:BLOCK_SIZE,budget:ADAPTIVE_BUDGET,split:400,legacy:false,floor:small?0:1,layout:small?SMALL_LAYOUT:LARGE_LAYOUT},
+  const probes=small?[]:[
+    {raw:c.raw,chain:64,passes:small?3:c.unfiltered?2:LARGE_PASSES,block:BLOCK_SIZE,budget:ADAPTIVE_BUDGET,split:400,legacy:false,floor:small?0:1,layout:small?SMALL_LAYOUT:LARGE_LAYOUT},
     {raw:c.raw,chain:small?256:0,passes:1,block:BLOCK_SIZE,budget:small?ADAPTIVE_BUDGET:0,split:small?400:0,legacy:small,floor:0,layout:0},
     {raw:c.adaptiveRaw,chain:0,passes:1,block:262144,budget:0,split:0,legacy:false,floor:0,layout:0}
   ];
   for(const q of probes){
-    try{publish(c,compressC(q.raw,q.chain,q.passes,q.block,q.budget,q.split,q.legacy,q.floor,q.layout));}
+    try{publish(c,compressC(q.raw,q.chain,q.passes,q.block,q.budget,q.split,q.legacy,q.floor,q.layout,2,c.unfiltered?1:REGION_PASSES));}
     catch(err){/* Retain the smallest complete, verified candidate already written. */}
   }
 }
 for(const c of candidates){
   if(c.raw.length>FULL_REFINEMENT_BYTES)continue;
   try{publish(c,compressC(c.raw,SMALL_CHAIN,SMALL_PASSES,BLOCK_SIZE,ADAPTIVE_BUDGET,SMALL_SPLIT));}
-  catch(err){/* Optional tuning cannot discard the verified v4 floor. */}
+  catch(err){/* Keep the smallest verified candidate already published. */}
 }

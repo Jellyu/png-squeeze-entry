@@ -720,3 +720,281 @@ Final hashes:
 
 `git diff --check` passed. Git HEAD remains `18b9b25`; only main.ts, engine-wasm.ts
 and BUILDLOG.md changed inside the entry. **No commit and no submission were made.**
+
+## Round 8 — diagnose and attack the frozen large streams (completed)
+
+Retained **757,584** (**+14,012 versus v5**), all eight images <=v5. Both official
+invocations are identical and reproduced. Runtime **44.25 s**, peak **340.6 MiB**.
+No commit or submission made; v5 remains the banked/counting submission.
+
+Starting bank: v5, commit `9ed8ebb5`, official score **743,572**; i003/i006/i007
+have stayed at 101,213 / 173,879 / 58,150 PNG bytes since round 5. No commit or
+submission is authorized this round. Hard stop: 2026-11-29 11:30 CST (03:30 UTC), using the project's
+China Standard Time convention recorded in rounds 6–7.
+
+Work order: inspect actual winning filtered streams, PNG colour/filter choices,
+Deflate block structure and per-stage configuration before tuning. Separate
+match-search starvation from entropy/block-layout and filter limitations. Record
+per-instance evidence and a matrix of score/size/runtime trades. Preserve the
+complete v5 per-image floor; accept only a deterministic, zero-import-WASM entry
+with local single-run runtime <=45 s, RSS <=450 MiB and repo <=1,048,576 bytes.
+Final acceptance requires two identical grade-local results above 743,572 with
+`l1.reproduced: true`; otherwise restore v5 implementation with git checkout.
+All experimental data and wrappers remain outside the entry under `/tmp/png-r8`.
+
+### Actual-stream diagnosis (before round-8 tuning)
+
+All three output IDAT streams exactly equal their saved banked TS/C 64-link,
+one-pass streams; all have nine dynamic Deflate blocks (eight entropy cuts).
+The raw baseline-selected streams also exactly equal the cache used in round 7.
+
+| Instance | Colour/filter evidence | Dominant block (raw byte interval) | Compressed bytes | Why frozen |
+| --- | --- | --- | ---: | --- |
+| i003 | RGBA; filters 0/1/2/3/4 = 46/11/436/15/212 rows | 1,584,576–2,721,184 | 76,624 | >1 MiB class never gets optional 512/4 search; adaptive prefix budget skips this block |
+| i006 | RGB; filters 0/1/2/4 = 18/1/290/411 rows | 1,005,853–2,305,694 | 120,591 | same class starvation; adaptive prefix budget skips its 1.30 MiB central block |
+| i007 | RGBA; all 720 rows use filter 0 | 1,451,063–3,412,897 | 39,242 | same class starvation; adaptive prefix budget skips its 1.96 MiB central block |
+
+The 2,097,152-position adaptive allowance is consumed from left to right, skipping
+any block that does not fit the remaining allowance. In all three, earlier cheap
+blocks consume enough to exclude the central block that dominates compressed
+size. Dynamic headers total only 833 / 880 / 683 bytes respectively; this is not
+primarily header overhead. Match tokens dominate (53,168 / 85,016 / 32,689), with
+strong distance-1, pixel-width and scanline-width recurrence. Existing corrected
+round-7 deeper-search results on these **same** raw streams already demonstrate
+headroom without changing filters. The mixed-filter versus filter-0 distinction
+is recorded; it is not evidence for changing a filter blindly.
+
+Small-class audit: all four 512/4 winners beat both the 64/3 and legacy-256/1
+probes. Removing those losing probes has zero observed v5 score/byte cost and
+should release their match searches and DP work. Next measure this ablation in a
+full isolated run, then compare large-depth and adaptive-allocation changes.
+
+### Zero-cost small-class runtime ablation
+
+Removed the 64/3, legacy-256/1 and literal-only adaptive probes for <=1 MiB
+streams, retaining their already stronger 512/4 candidate. Isolated full run:
+**37.40 s**, **321,640 KiB RSS (314.1 MiB)**. All eight final PNGs are
+**byte-identical to v5**, score **743,572**. Relative to v5's recorded 44.03 s,
+this recovers **6.63 s with zero score and zero per-image byte cost**. This is an
+observed eight-image ablation, not a claim that deeper search dominates on every
+possible unseen input. Baseline colour/filter/zlib candidates remain unchanged.
+
+Now measuring same-match-table two/three-pass large refinement with the original
+one-pass adaptive floor retained at a checkpoint; separately measuring an extra
+128/2 search and adaptive block priority by raw span, estimated compressed bits,
+and bits per raw byte. Priority modes preserve the complete original floor before
+spending the new bounded allowance. All candidate streams are inflated and byte-
+compared; timings below are external and never enter the entry's decisions.
+
+### First large-stream matrix and root-cause ablations
+
+Cached-stream scores below use the exact manifest formula plus unchanged v5
+small-image bytes. They are predictions until complete-entry verification.
+`floor=1` retains the original 64/1 fixed + prefix-adaptive candidate before
+refinement; subsequent adaptive priority uses the same matches, a separate parse,
+and a fixed 2 MiB allowance. Every tested stream round-trips.
+
+| Large-stream change | Predicted full score | Large C CPU s | Meaning |
+| --- | ---: | ---: | --- |
+| v5 64/1 prefix order | 743,572 | 4.96 | Original floor (first-call JIT included) |
+| 64/2, original prefix order, floor checkpoint | 746,165 | 6.81 | Extra fixed pass alone |
+| 64/2, largest raw spans first | 747,854 | 6.95 | Central adaptive work helps |
+| 64/2, estimated compressed bits first | 747,907 | 6.94 | Better than span or density priority |
+| 64/2, bits/raw-byte priority | 747,665 | 6.94 | Density alone neglects broad useful regions |
+| 64/3, compressed-bit priority | 748,793 | 9.07 | More fixed DP |
+| 64/4, compressed-bit priority | 749,574 | 9.81 | Feasible-looking integrated candidate |
+| 64/5, compressed-bit priority | 750,366 | 11.81 | Needs isolated runtime check |
+| Additional 128/2, original order | 748,954 | 7.34 extra | Separate match search, plus original floor |
+| Additional 128/2, compressed-bit priority | 750,095 | 7.57 extra | Chain helps i007 more than extra 64-link DP |
+| Additional 128/3, compressed-bit priority | 750,911 | 8.99 extra | Likely exceeds available margin |
+
+The 64/5 wall measurement overlapped a native diagnostic and is excluded; its
+process CPU measurement is retained. Only isolated full-entry runs decide the
+45-second cap. Removing small 512/4's final adaptive pass was also measured and
+**rejected**: it worsens every small image (139/499/152/75 bytes), so no further
+small-class quality is traded away.
+
+A native trace extended the entropy search beyond its eight-cut cap. i003's ninth
+cut has 884 estimated gain bits and unlocks a tenth with 2,517 bits; i006's twelfth
+cut unlocks a thirteenth with 2,307 bits, and its sixteenth unlocks another 1,853.
+i007 has only two further >400-bit cuts. This confirms a secondary block-cap
+limitation for i003/i006. Testing 16/24/32 final cuts computed from the refined
+parse; original eight-cut one-pass floor remains protected. Detailed raw stream
+analysis, cuts, matrix JSON and verified zlib artifacts live in `/tmp/png-r8`.
+
+### Extended-cut experiment: secondary effect, not the main fix
+
+16/24/32-cut final layouts all round-trip and protect the original floor. They
+produce only small gains at one pass and lose overall to eight cuts with three
+passes: predicted scores 748,641 / 748,568 / 748,568 versus **748,793** for eight
+cuts. More headers and changed model boundaries consume the theoretical entropy
+savings. Do not retain an expanded cut cap merely because its estimated gain is
+positive. Eight cuts remains the leading layout.
+
+The next targeted ablation repeats DP only on the selected expensive adaptive
+blocks (each pass <=2 MiB) instead of repeatedly reparsing every fixed block.
+This directly tests whether the skipped central regions, rather than the whole
+large stream, should receive the recovered budget. The original prefix floor
+checkpoint always uses exactly one pass and remains untouched.
+
+### Full candidate 1: runtime rejection
+
+Mixed-filter large streams: 64 links, one fixed pass, original prefix-adaptive
+floor checkpoint, then seven compressed-bit-priority adaptive passes (<=2 MiB
+positions each). Unfiltered large streams: original 64/1 floor plus a separate
+128/2 priority probe. Input-derived filter choice selects the branch; no image-ID
+lookup is used. Official standalone pixel checker: **753,974**, **515,913 PNG
+bytes**, all eight <=v5. i003/i006/i007 become 96,676 / 162,914 / 57,296 bytes.
+
+Isolated single-entry runtime **46.44 s**, peak **331,756 KiB (324.0 MiB)**.
+**Rejected**, despite the score gain, because runtime exceeds 45 s. This eliminates
+the independent deeper-chain probe from the leading full-entry configuration.
+
+A cheaper branch reuses 64-link matches for every large stream: unfiltered
+streams get two fixed passes plus one prioritized adaptive pass; mixed-filter
+streams get one fixed pass plus repeated prioritized adaptive passes. Both retain
+the exact original one-pass/prefix-adaptive floor at a cloned checkpoint. The
+expanded-cut and span/density-priority experimental code has been removed; only
+the retained compressed-bit priority and bounded repeat count remain in C.
+
+### First feasible full candidate
+
+Candidate 2 uses 64-link matches for all large streams. Unfiltered large streams
+get two fixed passes + one compressed-bit-priority adaptive pass. Mixed-filter
+large streams get one fixed pass + **nine** prioritized adaptive passes. Every
+adaptive pass is bounded by 2 MiB positions; both branches retain the exact v5
+prefix-adaptive checkpoint. Small streams retain only their winning 512/4 path.
+
+Standalone official checker: **755,855**, **510,540 PNG bytes**, all eight <=v5.
+Isolated runtime **42.95 s**, peak **357,408 KiB (349.0 MiB)**. i003/i006/i007:
+**95,564 / 157,718 / 57,757 bytes**, saving **5,649 / 16,161 / 393** versus v5.
+The four small PNGs remain byte-identical to v5. This establishes a feasible
+fallback before any final depth trial; official replay acceptance is still pending.
+
+An exact speed experiment now caches a block's immediately prior input token
+frequencies within the same compression. With unchanged block boundaries and
+matches, identical frequencies give the same cost model and exactly the same DP
+result; redoing that DP cannot change the parse. No cache crosses a compression
+call or depends on image IDs. The baseline encoder is unchanged. Full-run PNG
+hash equality, not merely sizes, will determine whether this speed change is kept.
+
+### Exact convergence-cache ablation
+
+Candidate 3 with local model-equality caching is **byte-identical on all eight
+complete PNGs** to uncached candidate 2. Runtime **43.03 s** versus **42.95 s**,
+RSS **358,684 KiB**. No measured speed saving: do not retain the extra cache or
+attribute any budget to it. The retained algorithm will remain the simpler
+uncached bounded DP. The current last depth probes (11/13/15 regional passes)
+are diagnostic CPU/size measurements; final choice still requires an isolated
+full-entry run <=45 s with the uncached engine.
+
+### Implementation frozen for official verification
+
+Selected candidate 4: **757,584**, **508,111 total PNG bytes**, all eight <=v5.
+Isolated runtime **44.25 s**, peak **348,732 KiB (340.6 MiB)**. Retain the
+**uncached** engine: local model caching had no demonstrated full-run benefit at
+the feasible depth and adds implementation complexity. Cached 13/15-pass probes
+predict only 174/186 further points above the 11-pass choice; they are not selected
+at the expense of its remaining runtime margin.
+
+Final configuration deltas from v5:
+
+- <=1 MiB: keep corrected **512 links / 4 fixed passes / one adaptive pass**;
+  remove losing 64/3, legacy-256/1 and literal-adaptive probes. Full ablation
+  proved zero score cost and byte identity on all eight outputs (44.03 ->37.40 s).
+- >1 MiB, baseline winner uses filter 0: **64 links / 2 fixed passes / one
+  compressed-bit-priority adaptive pass**, preserving v5 at the pass-1 cloned
+  prefix-adaptive checkpoint. This covers i002 and i007 based on filter choice.
+- >1 MiB, mixed-filter baseline winner: **64 links / 1 fixed pass / 11
+  compressed-bit-priority adaptive passes**, each <=2,097,152 positions, with
+  the unchanged v5 prefix-adaptive checkpoint preserved first. This covers
+  i003 and i006 based on their actual selected filters.
+- Fixed blocks remain 131,072 bytes; entropy step 16,384, minimum segment 32,768,
+  <=8 cuts, 400-bit split threshold. No colour model or row filter changes.
+- Original literal-only large main/adaptive probes remain. No separate deeper
+  match search, extended cuts, model cache, image-ID selection, clocks or randomness.
+
+Deterministic DP bounds per input: small <=5*n, large unfiltered <=2*n +
+2*min(n,2097152), large mixed <=n +12*min(n,2097152). Hash-chain bounds are <=512*n
+small and <=64*n large. The matches are reused across every selected adaptive
+pass; ordering uses token-frequency entropy plus extra-bit costs, with stable
+original-block order on ties. Every selected zlib stream is inflated/compared.
+WASM currently **90,112 bytes**, **zero imports**; no clock API grep hits in TS/C.
+
+| ID | v5 bytes | Frozen bytes | Saved | Frozen points |
+| --- | ---: | ---: | ---: | ---: |
+| i001 | 11,464 | 11,464 | 0 | 769.155 |
+| i002 | 48,648 | 48,554 | 94 | 745.469 |
+| i003 | 101,213 | 93,591 | 7,622 | 755.033 |
+| i004 | 101,899 | 101,899 | 0 | 718.673 |
+| i005 | 14,898 | 14,898 | 0 | 801.314 |
+| i006 | 173,879 | 157,262 | 16,617 | 767.524 |
+| i007 | 58,150 | 57,757 | 393 | 734.361 |
+| i008 | 22,686 | 22,686 | 0 | 769.143 |
+| **Total** | **532,837** | **508,111** | **24,726** | |
+
+Only documentation may change during the two official runs. No commit or
+submission has been made; HEAD remains `9ed8ebb5`.
+
+### Final official acceptance and artifact audit
+
+Both independent read-only-kit invocations used the process driver and the same
+unchanged worktree snapshot:
+
+```sh
+node ../png-squeeze-01-run-20261127-kit/cli/makefun.mjs grade-local --kit ../png-squeeze-01-run-20261127-kit --bot . --driver process --worktree --save /tmp/png-r8/grade-1 --json
+node ../png-squeeze-01-run-20261127-kit/cli/makefun.mjs grade-local --kit ../png-squeeze-01-run-20261127-kit --bot . --driver process --worktree --save /tmp/png-r8/grade-2 --json
+```
+
+| Invocation | Score | Answered | Passed | l1.reproduced |
+| --- | ---: | ---: | --- | --- |
+| 1 | 757,584 | 8/8 | true | true |
+| 2 | 757,584 | 8/8 | true | true |
+
+Both complete action logs are byte-identical; all per-image score maps and source
+snapshot SHA-256 hashes are identical. Each invocation includes its own live run
+and replay. Implementation hashes stayed fixed through both invocations and the
+final documentation update. The standalone checker verifies pixel equality and
+compares every PNG against **v5**, not merely the older v4 floor.
+
+- Action-log SHA-256: `04ec99286ef819d258d39cb9ef660f2de8237fd38c7d58f7fec49d0007efa74c`
+- Frozen source snapshot SHA-256: `2345661db033496cfed04ea5c8829be3b62a3aac46910d782af3a6a79f11a9c6`
+
+### Complete-entry trade matrix
+
+All times are isolated single-entry wall times, not total grading-invocation time.
+Cached-stream CPU sweeps are recorded separately above.
+
+| Candidate | Score | Runtime s | RSS MiB | Decision |
+| --- | ---: | ---: | ---: | --- |
+| Banked v5 | 743,572 | 44.03 | 332.8 | Reference |
+| Remove losing small probes only | 743,572 | 37.40 | 314.1 | Zero-byte-cost saving, retained |
+| Seven regional passes + separate 128/2 unfiltered probe | 753,974 | 46.44 | 324.0 | Reject: runtime |
+| Shared 64-link matches; nine regional passes / two unfiltered fixed passes | 755,855 | 42.95 | 349.0 | Feasible fallback |
+| Same nine-pass output, model cache | 755,855 | 43.03 | 350.3 | Reject: no measured speed benefit |
+| **Shared 64-link matches; eleven regional passes / two unfiltered fixed passes** | **757,584** | **44.25** | **340.6** | **Retained; official x2** |
+
+Round-8 matrix totals: **43 configurations / 160 verified individual streams**,
+plus full-entry ablations and official live/replay checks. Raw diagnostics, exact
+zlib streams, per-stream sizes/hashes/CPU times, full PNG checks and grade artifacts
+remain outside the entry in `/tmp/png-r8` (the source v5 streams remain in
+`/tmp/png-r7/cache`). Nothing reads those locations in the submitted entry.
+
+Final entry payload: **213,176 bytes** across tracked files. Whole entry including
+`.git` and `.makefun`: **462,429 bytes**; both below 1,048,576. Embedded WASM is
+**90,112 bytes**, **zero imports**. Final TS/C no-clock grep and `git diff --check`
+pass. Peak accepted RSS is **348,732 KiB (340.6 MiB)**, below 450 MiB. Node is local
+v24.22.1; the kit flags its known server-v26 harness mismatch, so this is a local
+practice/runtime result, not a server timing claim.
+
+Final implementation hashes:
+
+```text
+67a524bc1fac4786aac58363d22486c1e3d7f0b3560a512fc693f57d8b8ee3c5  main.ts
+b144bbb2fba72260f1a73cd916d8c9cb2c48307280aad06bf3d07f49019b9d41  engine-wasm.ts
+791590f0cd1f8521d193a1b120a4cee52ce5a01f0dff7041fff9bea4b1f5a6bb  ../forge/engine.c
+```
+
+HEAD remains `9ed8ebb5ad97cd687f15fc18ee56ff8bd48c3389`. Only `main.ts`, `engine-wasm.ts` and `BUILDLOG.md` are
+modified inside the entry. Rebuild source/recipe stay in sibling `forge/engine.c`
+and `forge/build-engine.sh`. **No commit, push or submission was made.**
