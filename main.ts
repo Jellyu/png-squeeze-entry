@@ -22,6 +22,7 @@ const SMALL_CHAIN=512,SMALL_PASSES=4,SMALL_SPLIT=400;
 const LARGE_PASSES=1;
 const REGION_PASSES=13;
 const SMALL_MATCH_PASSES=3;
+const VITERBI_GRID=2,VITERBI_PASSES=3;
 const SMALL_LAYOUT=0,LARGE_LAYOUT=0;
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
@@ -283,6 +284,40 @@ function formsFor(rgba,w,h){
   forms.push(form);
   return forms;
 }
+// Palette hubs retain complete RGBA tuples. The adjacency walk starts with the
+// most frequent colour, then keeps strongly connected colours next to it.
+function paletteHubs(rgba,w,h){
+  const a=analyse(rgba);
+  if(!a.colours)return [];
+  const cols=a.colours.map((c,i)=>({...c,order:i})),n=cols.length;
+  const map=new Map(cols.map((c,i)=>[c.key,i])),indices=new Uint8Array(w*h);
+  for(let p=0,d=0;p<indices.length;p++,d+=4)indices[p]=map.get(pixelKey(rgba[d],rgba[d+1],rgba[d+2],rgba[d+3]));
+  const edges=new Uint32Array(n*n);
+  for(let p=0;p<indices.length;p++){
+    const x=indices[p];
+    if(p%w){const y=indices[p-1];if(x!==y){edges[x*n+y]++;edges[y*n+x]++;}}
+    if(p>=w){const y=indices[p-w];if(x!==y){edges[x*n+y]++;edges[y*n+x]++;}}
+  }
+  let start=0;
+  for(let i=1;i<n;i++)if(cols[i].count>cols[start].count)start=i;
+  const used=new Uint8Array(n),order=[start];used[start]=1;
+  while(order.length<n){
+    const last=order[order.length-1];let best=-1,gain=-1,distance=Infinity;
+    for(let i=0;i<n;i++)if(!used[i]){
+      const x=cols[last],y=cols[i],g=edges[last*n+i];
+      const d=(x.r-y.r)**2+(x.g-y.g)**2+(x.b-y.b)**2+2*(x.a-y.a)**2;
+      if(g>gain||g===gain&&d<distance){best=i;gain=g;distance=d;}
+    }
+    used[best]=1;order.push(best);
+  }
+  const rank=new Int32Array(n);order.forEach((c,i)=>rank[c]=i);
+  const hubs=[makeForm(rgba,w,h,3,cols,'first'),makeForm(rgba,w,h,3,cols,'count'),
+    makeForm(rgba,w,h,3,cols.map((c,i)=>({...c,order:rank[i]})),'first')];
+  for(let i=0;i<hubs.length;i++)hubs[i].hub=['first','count','adjacency'][i];
+  // Compact truecolor remains a measured candidate alongside indexed PNGs.
+  if(!a.grey){hubs.push(makeForm(rgba,w,h,a.opaque?2:6));if(a.opaque)hubs.push(makeForm(rgba,w,h,6));}
+  return hubs;
+}
 // Build the PNG scanlines for a fixed filter, or choose a filter on each row
 // using either signed residual magnitude or the number of distinct byte pairs.
 function makeFiltered(form,w,h,choice){
@@ -339,7 +374,10 @@ async function createCEngine(){
   wasi.proc_exit=code=>{throw Error(`WASI exit ${code}`);};
   const {instance}=await WebAssembly.instantiate(Buffer.from(ENGINE_WASM_BASE64,'base64'),{wasi_snapshot_preview1:wasi});
   const ex=instance.exports;ex._initialize?.();
-  return function compressC(raw,chain,passes,blockSize,adaptiveBudget,split,legacy=false,floorPasses=0,layoutThreshold=0,adaptiveOrder=0,adaptivePasses=1,matchRefinement=0){
+  return function compressC(raw,chain,passes,blockSize,adaptiveBudget,split,legacy=false,floorPasses=0,layoutThreshold=0,adaptiveOrder=0,adaptivePasses=1,matchRefinement=0,viterbi=0,viterbiPasses=0,scanlineStride=0){
+    ex.ce_set_scanline_stride(scanlineStride);
+    ex.ce_set_viterbi(viterbi);
+    ex.ce_set_viterbi_passes(viterbiPasses);
     ex.ce_set_match_refinement(matchRefinement);
     ex.ce_set_adaptive_order(adaptiveOrder);
     ex.ce_set_adaptive_passes(adaptivePasses);
@@ -357,8 +395,8 @@ async function createCEngine(){
     }finally{ex.ce_reset();ex.free(ptr);}
   };
 }
-// Candidate zlib encoders. Actual compressed length, including palette chunks,
-// decides the winner rather than a proxy estimate.
+// A bounded zlib seed search leaves most of the work for C. Complete PNG size,
+// including palette and transparency chunks, decides each retained winner.
 const DEFLATE_OPTS=[{
   level:9,memLevel:8,strategy:Z.Z_DEFAULT_STRATEGY
 }
@@ -382,29 +420,30 @@ function encode(rgba,w,h){
     // when PNG colour type or palette overhead differs. Keep judging each form.
     let cache=sampleCaches.find(old=>old.bpp===f.bpp&&sameBytes(old.samples,f.samples));
     if(!cache){cache={bpp:f.bpp,samples:f.samples,adaptive:null,choices:new Map()};sampleCaches.push(cache);}
-    const choices=f.ct===3?[0,'minsum','pairs']:[0,1,2,4,'minsum','pairs'];
+    const choices=f.ct===3?[0]:[0,'minsum','pairs'];
     let formBest=null;
     for(const choice of choices){
       let memo=cache.choices.get(choice);
       if(!memo){
         if(choice==='minsum')cache.adaptive=makeFiltered(f,w,h,'adaptive');
         const raw=choice==='minsum'?cache.adaptive[0]:choice==='pairs'?cache.adaptive[1]:makeFiltered(f,w,h,choice);
-        memo={raw,zs:DEFLATE_OPTS.map(opts=>deflateSync(raw,opts))};cache.choices.set(choice,memo);
+        memo={raw,zs:DEFLATE_OPTS.map((opts,k)=>k===2||k===(choice===0?0:1)?deflateSync(raw,opts):null)};cache.choices.set(choice,memo);
       }
       for(let k=0;k<DEFLATE_OPTS.length;k++){
         const raw=memo.raw,z=memo.zs[k],opts=DEFLATE_OPTS[k];
+        if(!z)continue;
         const size=z.length+(f.plte?f.plte.length+12:0)+(f.trns?f.trns.length+12:0);
         if(!formBest||size<formBest.size)formBest={size,z,raw,form:f,choice,opt:opts,ct:f.ct};
       }
     }
-    formBest.adaptiveRaw=cache.adaptive[2];
+    formBest.adaptiveRaw=cache.adaptive?cache.adaptive[2]:formBest.raw;
     if(!best||formBest.size<best.size)best=formBest;
   }
   const raw=best.raw;
   if(!inflateSync(best.z).equals(Buffer.from(raw)))throw Error('zlib round-trip failed');
   return {raw,unfiltered:best.choice===0,z:best.z,ct:best.form.ct,plte:best.form.plte,trns:best.form.trns,adaptiveRaw:best.adaptiveRaw,w,h};
 }
-// Finish and write every round-1 answer before custom work.
+// Finish and write every zlib seed answer before custom work.
 const candidates=[];
 for(const id of readdirSync(I).sort()){
   const src=readFileSync(join(I,id,'image.png'));
@@ -412,7 +451,14 @@ for(const id of readdirSync(I).sort()){
   try{
     const im=decode(new Uint8Array(src.buffer,src.byteOffset,src.byteLength));
     const c=encode(im.rgba,im.width,im.height);
-    candidates.push({id,...c});
+    const alternatives=[];
+    for(const f of paletteHubs(im.rgba,im.width,im.height)){
+      const raw=makeFiltered(f,im.width,im.height,0);
+      if(c.ct===f.ct&&sameBytes(c.raw,raw)&&sameBytes(c.plte,f.plte)&&sameBytes(c.trns,f.trns))continue;
+      if(alternatives.some(old=>old.ct===f.ct&&sameBytes(old.raw,raw)&&sameBytes(old.plte,f.plte)&&sameBytes(old.trns,f.trns)))continue;
+      alternatives.push({raw,ct:f.ct,plte:f.plte,trns:f.trns,hub:f.hub});
+    }
+    candidates.push({id,...c,alternatives});
     output=makePng(c.w,c.h,c.ct,c.z,c.plte,c.trns);
   }catch(err){
     // Preserve the supplied valid PNG if the baseline encoder cannot handle this input.
@@ -422,18 +468,18 @@ for(const id of readdirSync(I).sort()){
 }
 // RGB/RGBA images first, largest existing streams first within each group.
 candidates.sort((a,b)=>Number(b.ct===2||b.ct===6)-Number(a.ct===2||a.ct===6)||b.z.length-a.z.length||(a.id<b.id?-1:a.id>b.id?1:0));
-// The corrected C parser reproduces every banked TS floor stream exactly.
-// Preserve that path and round-6's compatibility probes before optional tuning.
+// Complete the banked C path before the Viterbi and alternate-form trials.
 const compressC=await createCEngine();
-function publish(c,z){
-  if(z.length<c.floorSize){
-    const png=makePng(c.w,c.h,c.ct,z,c.plte,c.trns);
+function overhead(c){return 57+(c.plte?c.plte.length+12:0)+(c.trns?c.trns.length+12:0);}
+function publish(c,z,form=c){
+  if(z.length+overhead(form)<c.bestSize){
+    const png=makePng(c.w,c.h,form.ct,z,form.plte,form.trns);
     writeFileSync(join(O,c.id,'image.png'),png);
-    c.floorSize=z.length;
+    c.bestSize=png.length;
   }
 }
 for(const c of candidates){
-  c.floorSize=c.z.length;
+  c.bestSize=c.z.length+overhead(c);
   const small=c.raw.length<=FULL_REFINEMENT_BYTES;
   const probes=small?[]:[
     {raw:c.raw,chain:64,passes:small?3:c.unfiltered?2:LARGE_PASSES,block:BLOCK_SIZE,budget:ADAPTIVE_BUDGET,split:400,legacy:false,floor:small?0:1,layout:small?SMALL_LAYOUT:LARGE_LAYOUT},
@@ -443,13 +489,19 @@ for(const c of candidates){
   for(const q of probes){
     // Literal-only Deflate spends at least one bit per input byte, plus zlib's
     // six wrapper bytes. This bound also covers stored blocks.
-    if(q.chain<=0&&Math.ceil(q.raw.length/8)+6>=c.floorSize)continue;
-    try{publish(c,compressC(q.raw,q.chain,q.passes,q.block,q.budget,q.split,q.legacy,q.floor,q.layout,2,c.unfiltered?1:REGION_PASSES));}
+    if(q.chain<=0&&Math.ceil(q.raw.length/8)+6+overhead(c)>=c.bestSize)continue;
+    try{publish(c,compressC(q.raw,q.chain,q.passes,q.block,q.budget,q.split,q.legacy,q.floor,q.layout,2,c.unfiltered?1:REGION_PASSES,0,c.ct===3||c.ct===6?4:VITERBI_GRID,VITERBI_PASSES,q.raw.length/c.h));}
     catch(err){/* Retain the smallest complete, verified candidate already written. */}
   }
 }
 for(const c of candidates){
   if(c.raw.length>FULL_REFINEMENT_BYTES)continue;
-  try{publish(c,compressC(c.raw,SMALL_CHAIN,SMALL_PASSES,BLOCK_SIZE,ADAPTIVE_BUDGET,SMALL_SPLIT,false,0,0,0,1,SMALL_MATCH_PASSES));}
+  try{publish(c,compressC(c.raw,SMALL_CHAIN,SMALL_PASSES,BLOCK_SIZE,ADAPTIVE_BUDGET,SMALL_SPLIT,false,0,0,0,1,SMALL_MATCH_PASSES,c.ct===3||c.ct===6?4:VITERBI_GRID,VITERBI_PASSES,c.raw.length/c.h));}
   catch(err){/* Keep the smallest verified candidate already published. */}
+}
+for(const c of candidates)for(const f of c.alternatives){
+  try{
+    publish(c,compressC(f.raw,32,1,BLOCK_SIZE,0,400),f);
+    if(c.ct===3&&f.hub==='first'&&f.raw.length<=FULL_REFINEMENT_BYTES)publish(c,compressC(f.raw,SMALL_CHAIN,SMALL_PASSES,BLOCK_SIZE,ADAPTIVE_BUDGET,SMALL_SPLIT,false,0,0,0,1,SMALL_MATCH_PASSES,4,1,f.raw.length/c.h),f);
+  }catch(err){/* Preserve the complete winner, including its colour-model overhead. */}
 }

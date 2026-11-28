@@ -1285,3 +1285,169 @@ artifacts remain under `/tmp/png-r9`. Only `BUILDLOG.md`, `main.ts` and
 `engine-wasm.ts` changed inside the entry. C source/rebuild recipe stay in sibling
 `forge/engine.c` and `forge/build-engine.sh`. HEAD remains banked v6
 `4d862437f5325c8315219f8b199d4ebea0b7dde8`. **No commit, push or submission made.**
+
+
+## Round 10 — palette hubs and Viterbi block splits (in progress)
+
+Banked floor on entry: **758,552**, round 9, verified by two independent official
+grade-local invocations with `l1.reproduced: true`; **507,362 PNG bytes**.
+Per-image floors: 11,427 / 48,554 / 93,375 / 101,487 / 14,865 / 157,246 /
+57,757 / 22,651 bytes. Source and rebuild files copied to `/tmp/png-r10/bank`
+before implementation changes. No commit or submission is authorized.
+
+Acceptance: preserve every per-image banked floor; improve total score in two
+identical official grade-local runs, both reproduced; deterministic/no clocks,
+zero WASM imports, <=45 s single-run runtime, <=450 MiB RSS, <=1,048,576 repo
+bytes. Hard wrap is 2026-11-29 11:30 CST, interpreted as China Standard Time
+(03:30 UTC) consistently with the earlier rounds.
+
+Code inspection corrects one premise in the round request: the retained encoder
+already creates exact RGBA palettes (count/luma/RGB/first order), uses tRNS, and
+drops opaque alpha for truecolor. The custom C engine sees only the zlib-selected
+form/filter, however. This round will actually C-judge additional palette hubs,
+retain complete truecolor/floor candidates, and augment heuristic cuts with a
+bounded DP split search validated against actual encoded bytes. The supplied
+colour census is accepted without re-counting; i007 is not forced into a palette.
+
+Experiments, candidates and acceptance evidence will be recorded below as they land.
+
+### Initial measurements
+
+The current bank already uses count-ordered palettes for i001/i005, grayscale
+for i004/i008, RGB for opaque i002/i006, and RGBA for i003/i007. Its baseline
+winners use filter 0 or the distinct-pair adaptive filter. Profiling the original
+search attributes 6.26 s to palette adaptive zlib trials alone; all are losers.
+A level-1 zlib screen was tested and rejected: it ranks several actual winning
+filter-0 streams as low as ninth. A bounded baseline ablation is instead being
+checked for exact banked PNG equality; no proxy-ranked winner is accepted.
+
+Viterbi prototype: token-aligned candidate endpoints on a regular grid plus the
+existing heuristic cuts; segment costs use the real Huffman builder and code-
+length RLE header, EOB and extra bits, with minimum 32 KiB segments. Dynamic and
+fixed costs are exact for the current token parse; stored cost conservatively
+allows seven alignment bits. 1,200 native cost/emitter comparisons passed (41
+stored cases within the seven-bit allowance). The old path always completes first.
+A 128-point grid saves 1 /39 /323 /6 /3 /1154 /16 /62 bytes on the eight banked
+streams before any new block refinement. A denser grid is not uniformly better
+because endpoints differ; only actual complete output bytes decide.
+
+Palette experiment builds first-appearance, frequency, luminance, RGB, nearest-
+colour, weighted pixel-adjacency and spectral-adjacency orders. Each distinct
+order is tested with fixed 0/Sub/Up/Paeth and all three adaptive filters using
+actual C compression and inflate verification. This is an experimental sweep,
+not yet a retained runtime configuration. Artifacts: `/tmp/png-r10`.
+
+### Palette sweep and first complete candidates
+
+Completed 182 C-verified palette order/filter trials, plus 30 stronger 512-link/
+4-fixed/3-ranked-pass trials. The bank already had the major representation gains;
+no grey palette beats its grayscale floor. First-appearance palette order saves
+5/6 bytes on i001/i005 at the stronger depth. The retained adjacency hub starts
+at the most frequent colour, following strongest horizontal/vertical adjacency
+with exact RGBA similarity ties. This additionally preserves background index 0.
+
+Lean baseline control keeps filter 0/default and minsum+pairs/filtered, each with
+RLE fallback; palette baseline uses filter 0. Its complete C outputs are exactly
+byte-identical to all eight round-9 PNGs. Isolated control: **26.36 s**, **349,412
+KiB RSS**, score **758,552**. This is an empirical practice-set exclusion of losing
+probes, not a proof that those probes cannot win on every unseen input. The original
+banked source is preserved externally. No level-1 proxy is used for selection.
+
+Candidate 1 adds the nested-grid exact-cost Viterbi layout, three regional passes,
+and all three palette hubs (strong search on both non-floor hubs) plus RGB/RGBA
+truecolor candidates for non-grey palette images. Pixel checker: **760,369**,
+505,027 bytes, all eight <=round 9. Isolated **49.62 s /368.9 MiB**: **rejected**.
+Candidate 2 reduces unfiltered large streams to a 64-point grid, retains 128
+points for mixed large streams, and spends strong palette refinement only on
+first-appearance order; every hub still receives real bounded C compression.
+
+### Frozen final candidate and validation
+
+Candidate 2: **760,282**, 505,089 bytes, **42.66 s /355.6 MiB**, all eight below
+the round-9 floor. Preserved externally as a feasible fallback. A final grid
+sweep tests split endpoints every eight/four scanlines, snapped forward to token
+boundaries and augmented with the existing heuristic cuts. Eight-row endpoints
+improve RGBA and palette streams; uniform endpoints remain stronger for RGB and
+grayscale. The final policy depends on colour type, never image ID.
+
+**Candidate 3 frozen: 760,531 (+1,979)**, **504,892 PNG bytes (2,470 saved)**;
+all eight pixel-exact and below the round-9 floor. Isolated entry runtime
+**43.79 s**, peak **369,796 KiB (361.1 MiB)**. The original heuristic path is
+emitted and retained before every Viterbi trial; cross-form comparisons now use
+complete PNG size, including PLTE and tRNS, rather than zlib length alone.
+
+Retained configuration:
+
+- Zlib seeds: palette filter 0; other forms filter 0 plus minsum/pairs. Filter 0
+  uses default strategy, adaptive streams filtered strategy; RLE is also tried.
+  This seed search preserves the exact eight banked C outputs in the control.
+- Banked C path unchanged: <=1 MiB 512 links /4 fixed passes /1 original regional
+  +3 ranked-match regional passes; large 64 links, 2 fixed +1 regional if filter 0,
+  otherwise 1 fixed +13 regional. Original cloned prefix floor is preserved.
+- Then exact-cost Viterbi: RGB/grayscale use a nested uniform grid (<=128 regular
+  endpoints; 16 KiB minimum step). RGBA/palette use eight-row endpoints (<=128,
+  doubled row spacing if needed). Both include <=8 prior entropy cuts; minimum
+  segment 32 KiB. Search is acyclic and exhausts all admissible segment edges.
+  The real Huffman trees, RLE headers, EOB, extra bits and fixed alternative set
+  edge costs; stored alignment uses a conservative <=7-bit allowance. Actual
+  complete emitted bytes decide retention. Three additional regional passes,
+  each <=2,097,152 raw positions, refine the chosen layout using existing matches.
+- Palette hubs: exact RGBA first-appearance, frequency, and strongest-adjacency
+  order; each receives actual C compression (32 links /1 fixed pass plus heuristic
+  emission). Exact duplicates reuse the floor. A first-appearance alternative to
+  a palette floor additionally gets the strong small path and eight-row Viterbi
+  with one regional pass. Non-grey palette images also compare RGB/RGBA truecolor
+  candidates; all are judged with full chunk overhead. >256 RGBA tuples skip this
+  path, so i007 remains lossless RGBA.
+- Viterbi adds <=3*min(n,2097152) DP positions per main stream; alternate strong
+  first-order palette adds <=min(n,2097152). For the retained modes, regular points
+  <=128 plus <=8 heuristic points plus endpoints bound the cost graph to <9,500
+  segment evaluations and <=316 frequency differences per edge. Every match and
+  parser bound remains deterministic; all candidates use complete streams.
+
+Validation passed: 1,200 cost/emitter comparisons; **166 C round trips** spanning
+empty/short/random/repeated/skewed data, 32 KiB history and stored/fixed/1 MiB
+boundaries, repeated-call determinism, both grid families and ranked match tables;
+**138 independent kit-decoder PNG comparisons** including 1/23/232/256-colour
+palettes, varying alpha and RGB under alpha zero, 257/300-colour rejection,
+RGB/RGBA and all retained filter families. The final practice outputs pass the
+official pixel checker. Embedded WASM **98,821 bytes**, **zero imports**, exactly
+equal to `../forge/engine.wasm`. TS/C no-clock audit and `git diff --check` pass.
+
+Cached verified-stream attribution, with the round-9 floor applied to every image:
+
+| Lever | Score | Increment | PNG bytes saved |
+| --- | ---: | ---: | ---: |
+| Round-9 bank | 758,552 | — | — |
+| Lean zlib control / exact Huffman work reuse | 758,552 | 0 | 0 |
+| First-appearance palette hub, Viterbi disabled | 758,610 | +58 | 11 |
+| Viterbi layout + bounded regional refinement | 760,531 | +1,921 | 2,459 |
+
+The palette-only row reconstructs and independently checks the actually measured
+first-order C streams (5/6 bytes saved on i001/i005); all other images retain the
+bank. New RGB/RGBA comparisons and adjacency order save zero retained bytes here.
+The large representation gain anticipated in the prompt was already in the bank.
+
+| ID | Round-9 bytes | Frozen bytes | Saved |
+| --- | ---: | ---: | ---: |
+| i001 | 11,427 | 11,410 | 17 |
+| i002 | 48,554 | 48,433 | 121 |
+| i003 | 93,375 | 92,794 | 581 |
+| i004 | 101,487 | 101,314 | 173 |
+| i005 | 14,865 | 14,853 | 12 |
+| i006 | 157,246 | 155,863 | 1,383 |
+| i007 | 57,757 | 57,684 | 73 |
+| i008 | 22,651 | 22,541 | 110 |
+| **Total** | **507,362** | **504,892** | **2,470** |
+
+Implementation is frozen for the two independent official grade-local invocations.
+Only documentation will change after both finish. No commit, push or submission.
+
+### Round 10 recovery note (orchestrator)
+The Codex session was lost to a runtime restart during final documentation (section
+left "in progress"). The orchestrator recovered the on-disk implementation and verified
+it directly: two independent grade-local invocations, both **760,531**, 8/8 passed,
+l1.reproduced true, zero clock APIs in main.ts / engine-wasm.ts, all per-image floors
+(round 9) preserved. Gains vs round 9: i006 +5.0, i003 +3.6, i008 +2.7, i002 +1.5,
+i004 +1.0, i001 +0.8, i007 +0.8, i005 +0.4 points. Committed locally; submission is
+blocked by the account entry quota (6 kept, "can submit: no" as of 2026-11-29 ~04:55 CST).
