@@ -13,6 +13,12 @@ import {
   deflateSync, inflateSync, constants as Z
 }
 from 'node:zlib';
+// Work limits depend only on filtered input bytes, never elapsed execution time.
+const CHAIN_LIMIT=64;
+const BLOCK_SIZE=131072;
+// Streams above 1 MiB get one DP pass; smaller streams get two.
+const FULL_REFINEMENT_BYTES=1048576;
+const LARGE_REFINEMENT_BYTES=0;
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 const SIG = Uint8Array.of(137,80,78,71,13,10,26,10);
@@ -276,56 +282,41 @@ function formsFor(rgba,w,h){
 // Build the PNG scanlines for a fixed filter, or choose a filter on each row
 // using either signed residual magnitude or the number of distinct byte pairs.
 function makeFiltered(form,w,h,choice){
-  const {
-    samples,bpp
-  }
-  =form,stride=w*bpp,raw=new Uint8Array(h*(stride+1)),tmp=Array.from({
-    length:5
-  }
-  ,()=>new Uint8Array(stride));
-  let prev=null;
+  const {samples,bpp}=form,stride=w*bpp,raw=new Uint8Array(h*(stride+1));
+  const adaptive=choice==='adaptive',paired=adaptive?new Uint8Array(raw.length):null;
+  const tmp=Array.from({length:5},()=>new Uint8Array(stride));
   const pairSeen=new Uint32Array(65536);
-  let stamp=0;
+  let prev=null,stamp=0;
   for(let y=0;y<h;y++){
     const cur=samples.subarray(y*stride,(y+1)*stride),off=y*(stride+1);
-    let type=choice;
-    if(choice==='minsum'||choice==='pairs'){
-      let best=Infinity;
+    if(adaptive||choice==='minsum'||choice==='pairs'){
+      let best=Infinity,bestPair=Infinity,type=0,pairType=0;
       for(let t=0;t<5;t++){
         const out=tmp[t];
         for(let i=0;i<stride;i++){
           const l=i>=bpp?cur[i-bpp]:0,u=prev?prev[i]:0,ul=prev&&i>=bpp?prev[i-bpp]:0;
-          let pred=t===0?0:t===1?l:t===2?u:t===3?((l+u)>>1):paeth(l,u,ul);
+          const pred=t===0?0:t===1?l:t===2?u:t===3?((l+u)>>1):paeth(l,u,ul);
           out[i]=(cur[i]-pred)&255;
         }
-        let cost=0;
-        if(choice==='minsum'){
-          for(let i=0;i<stride;i++){
-            const v=out[i];
-            cost+=v<128?v:256-v;
-          }
+        let sum=0,pairs=0;
+        if(adaptive||choice==='minsum'){
+          for(let i=0;i<stride;i++){const v=out[i];sum+=v<128?v:256-v;}
         }
-        else{
-          const s=++stamp;
+        if(adaptive||choice==='pairs'){
+          const stampValue=++stamp;
           for(let i=1;i<stride;i++){
-            const p=(out[i-1]<<8)|out[i];
-            if(pairSeen[p]!==s){
-              pairSeen[p]=s;
-              cost++;
-            }
+            const pair=(out[i-1]<<8)|out[i];
+            if(pairSeen[pair]!==stampValue){pairSeen[pair]=stampValue;pairs++;}
           }
         }
-        if(cost<best){
-          best=cost;
-          type=t;
-        }
+        const cost=choice==='pairs'?pairs:sum;
+        if(cost<best){best=cost;type=t;}
+        if(adaptive&&pairs<bestPair){bestPair=pairs;pairType=t;}
       }
-      raw[off]=type;
-      raw.set(tmp[type],off+1);
-    }
-    else{
-      type=choice;
-      const out=raw.subarray(off+1,off+1+stride);
+      raw[off]=type;raw.set(tmp[type],off+1);
+      if(adaptive){paired[off]=pairType;paired.set(tmp[pairType],off+1);}
+    }else{
+      const type=choice,out=raw.subarray(off+1,off+1+stride);
       for(let i=0;i<stride;i++){
         const l=i>=bpp?cur[i-bpp]:0,u=prev?prev[i]:0,ul=prev&&i>=bpp?prev[i-bpp]:0;
         const pred=type===0?0:type===1?l:type===2?u:type===3?((l+u)>>1):paeth(l,u,ul);
@@ -335,7 +326,7 @@ function makeFiltered(form,w,h,choice){
     }
     prev=cur;
   }
-  return raw;
+  return adaptive?[raw,paired]:raw;
 }
 // Candidate zlib encoders. Actual compressed length, including palette chunks,
 // decides the winner rather than a proxy estimate.
@@ -353,34 +344,249 @@ function encode(rgba,w,h){
   let best=null;
   for(const f of formsFor(rgba,w,h)){
     const choices=f.ct===3?[0,'minsum','pairs']:[0,1,2,4,'minsum','pairs'];
+    // The two adaptive heuristics use exactly the same five residual rows.
+    // Share their calculation while retaining the original candidate/tie order.
+    let adaptive=null;
     for(const choice of choices){
-      const raw=makeFiltered(f,w,h,choice);
+      if(choice==='minsum')adaptive=makeFiltered(f,w,h,'adaptive');
+      const raw=choice==='minsum'?adaptive[0]:choice==='pairs'?adaptive[1]:makeFiltered(f,w,h,choice);
       for(const opts of DEFLATE_OPTS){
         const z=deflateSync(raw,opts);
         const size=z.length+(f.plte?f.plte.length+12:0)+(f.trns?f.trns.length+12:0);
         if(!best||size<best.size)best={
-          size,z,form:f,choice,opt:opts,ct:f.ct
+          size,z,raw,form:f,choice,opt:opts,ct:f.ct
         }
         ;
       }
     }
   }
-  return makePng(w,h,best.form.ct,best.z,best.form.plte,best.form.trns);
+  const raw=best.raw;
+  if(!inflateSync(best.z).equals(Buffer.from(raw)))throw Error('zlib round-trip failed');
+  return {raw,z:best.z,ct:best.form.ct,plte:best.form.plte,trns:best.form.trns,w,h};
 }
+// RFC 1951 tables. All bit codes are emitted least significant bit first.
+const LEN_BASE=[3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258];
+const LEN_EXTRA=[0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0];
+const DIST_BASE=[1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577];
+const DIST_EXTRA=[0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13];
+const DC=new Uint8Array(32769);
+// Literal/length symbol needs nine bits.
+const LS=new Uint16Array(259);
+for(let l=3;l<=258;l++){let c=0;while(c<28&&l>=LEN_BASE[c+1])c++;LS[l]=257+c;}
+for(let c=0;c<30;c++)for(let d=DIST_BASE[c];d<(c===29?32769:DIST_BASE[c+1]);d++)DC[d]=c;
+function huffman(freq,limit){
+  const live=[];
+  for(let s=0;s<freq.length;s++)if(freq[s])live.push(s);
+  if(!live.length)live.push(0);
+  if(live.length===1)live.push(live[0]===0?1:0);
+  const nodes=live.map(s=>({f:freq[s]||1,s,left:null,right:null}));
+  const queue=nodes.slice();
+  while(queue.length>1){
+    queue.sort((a,b)=>a.f-b.f||a.s-b.s);
+    const a=queue.shift(),b=queue.shift();
+    queue.push({f:a.f+b.f,s:Math.min(a.s,b.s),left:a,right:b});
+  }
+  const counts=new Int32Array(limit+1);
+  function visit(n,d){if(n.left){visit(n.left,d+1);visit(n.right,d+1);}else counts[Math.min(limit,d)]++;}
+  visit(queue[0],0);
+  let slots=0;
+  for(let l=1;l<=limit;l++)slots+=counts[l]*(1<<(limit-l));
+  while(slots>(1<<limit)){
+    let l=limit-1;while(!counts[l])l--;
+    counts[l]--;counts[l+1]+=2;counts[limit]--;slots--;
+  }
+  live.sort((a,b)=>(freq[a]||1)-(freq[b]||1)||a-b);
+  const lengths=new Uint8Array(freq.length);
+  let k=0;
+  for(let l=limit;l>=1;l--)for(let j=0;j<counts[l];j++)lengths[live[k++]]=l;
+  return lengths;
+}
+function codes(lengths){
+  const count=new Uint16Array(16),next=new Uint16Array(16),out=new Uint16Array(lengths.length);
+  for(const l of lengths)if(l)count[l]++;
+  let n=0;
+  for(let l=1;l<=15;l++){n=(n+count[l-1])<<1;next[l]=n;}
+  for(let s=0;s<lengths.length;s++){
+    const l=lengths[s];let x=next[l]++,r=0;
+    for(let j=0;j<l;j++){r=(r<<1)|(x&1);x>>>=1;}out[s]=r;
+  }
+  return out;
+}
+function codeLengthRuns(ll,dd){
+  let nl=ll.length;while(nl>257&&!ll[nl-1])nl--;
+  let nd=dd.length;while(nd>1&&!dd[nd-1])nd--;
+  const seq=[...ll.subarray(0,nl),...dd.subarray(0,nd)],runs=[],freq=new Uint32Array(19);
+  function add(s,v=0,n=0){runs.push([s,v,n]);freq[s]++;}
+  for(let i=0;i<seq.length;){
+    const v=seq[i];let n=1;while(i+n<seq.length&&seq[i+n]===v)n++;i+=n;
+    if(v===0){
+      while(n>=11){const k=Math.min(n,138);add(18,k-11,7);n-=k;}
+      if(n>=3){add(17,n-3,3);n=0;}while(n-->0)add(0);
+    }else{
+      add(v);n--;while(n>=3){const k=Math.min(n,6);add(16,k-3,2);n-=k;}while(n-->0)add(v);
+    }
+  }
+  const cl=huffman(freq,7),order=[16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15];
+  let nc=19;while(nc>4&&!cl[order[nc-1]])nc--;
+  let bits=14+3*nc;for(const [s,v,n] of runs)bits+=cl[s]+n;
+  return {nl,nd,nc,runs,cl,order,bits};
+}
+class BitWriter {
+  out; at=0; hold=0; n=0;
+  constructor(cap){this.out=new Uint8Array(cap);}
+  put(v,n){this.hold|=v<<this.n;this.n+=n;while(this.n>=8){this.out[this.at++]=this.hold&255;this.hold>>>=8;this.n-=8;}}
+  align(){if(this.n)this.put(0,8-this.n);}
+}
+function tokenStats(raw,start,end,lens,dists){
+  const lf=new Uint32Array(286),df=new Uint32Array(30);lf[256]=1;
+  for(let p=start;p<end;){const l=lens[p];if(l>=3){lf[LS[l]]++;df[DC[dists[p]]]++;p+=l;}else{lf[raw[p]]++;p++;}}
+  return {lf,df};
+}
+function emitBlock(w,raw,start,end,lens,dists,final){
+  const {lf,df}=tokenStats(raw,start,end,lens,dists),ll=huffman(lf,15),dd=huffman(df,15),hdr=codeLengthRuns(ll,dd);
+  const fl=new Uint8Array(288);for(let s=0;s<288;s++)fl[s]=s<144?8:s<256?9:s<280?7:8;
+  const fd=new Uint8Array(32).fill(5);
+  let dynamic=3+hdr.bits,fixed=3;
+  for(let s=0;s<286;s++){dynamic+=lf[s]*ll[s];fixed+=lf[s]*fl[s];if(s>=257){dynamic+=lf[s]*LEN_EXTRA[s-257];fixed+=lf[s]*LEN_EXTRA[s-257];}}
+  for(let s=0;s<30;s++){dynamic+=df[s]*(dd[s]+DIST_EXTRA[s]);fixed+=df[s]*(5+DIST_EXTRA[s]);}
+  const stored=(end-start)*8+40*Math.ceil((end-start)/65535)+7;
+  if(end>start&&stored<Math.min(dynamic,fixed)){
+    for(let p=start;p<end;){const n=Math.min(65535,end-p);w.put(final&&p+n===end?1:0,3);w.align();w.put(n,16);w.put(n^65535,16);for(let i=0;i<n;i++)w.put(raw[p+i],8);p+=n;}return;
+  }
+  const useFixed=fixed<dynamic,lit=useFixed?fl:ll,dist=useFixed?fd:dd,lc=codes(lit),dc=codes(dist);
+  w.put((final?1:0)|(useFixed?2:4),3);
+  if(!useFixed){
+    w.put(hdr.nl-257,5);w.put(hdr.nd-1,5);w.put(hdr.nc-4,4);
+    for(let i=0;i<hdr.nc;i++)w.put(hdr.cl[hdr.order[i]],3);
+    const cc=codes(hdr.cl);for(const [s,v,n] of hdr.runs){w.put(cc[s],hdr.cl[s]);if(n)w.put(v,n);}
+  }
+  for(let p=start;p<end;){const l=lens[p];if(l>=3){
+    const c=LS[l],d=dists[p],ds=DC[d];w.put(lc[c],lit[c]);w.put(l-LEN_BASE[c-257],LEN_EXTRA[c-257]);w.put(dc[ds],dist[ds]);w.put(d-DIST_BASE[ds],DIST_EXTRA[ds]);p+=l;
+  }else{w.put(lc[raw[p]],lit[raw[p]]);p++;}}
+  w.put(lc[256],lit[256]);
+}
+// Keep progressively longer matches: the nearest match remains available to the parser.
+function findMatches(raw,chainLimit=CHAIN_LIMIT){
+  const n=raw.length,K=4,ml=new Uint16Array(n*K),md=new Uint16Array(n*K),prev=new Int32Array(n),head=new Int32Array(65536).fill(-1);
+  let oldLen=0,oldDist=0,nearLen=0,nearDist=0;
+  for(let p=0;p<n-2;p++){
+    const hash=((raw[p]*251+raw[p+1])*251+raw[p+2])&65535;
+    let q=head[hash];prev[p]=q;head[hash]=p;
+    const max=Math.min(258,n-p),min=Math.max(0,p-32768);let best=2,k=0;
+    // A match at p-1 also guarantees a match one byte shorter at p.
+    if(oldLen>3&&oldDist<=p){best=oldLen-1;while(best<max&&raw[p+best]===raw[p-oldDist+best])best++;ml[p*K]=best;md[p*K]=oldDist;k=1;}
+    for(let tries=0;q>=min&&q>=0&&tries<chainLimit&&best<max;tries++,q=prev[q]){
+      if(raw[q+best]!==raw[p+best]||raw[q]!==raw[p]||raw[q+1]!==raw[p+1]||raw[q+2]!==raw[p+2])continue;
+      let l=3;while(l<max&&raw[q+l]===raw[p+l])l++;
+      if(l>best){best=l;const slot=p*K+Math.min(k,K-1);ml[slot]=l;md[slot]=p-q;k++;}
+    }
+    // Also preserve the nearest short match if a propagated long match skipped it.
+    q=prev[p];
+    if(k&&q>=min&&q>=0&&p-q<md[p*K]&&raw[q]===raw[p]&&raw[q+1]===raw[p+1]&&raw[q+2]===raw[p+2]){
+      let l=nearDist===p-q?Math.max(3,nearLen-1):3;while(l<max&&raw[q+l]===raw[p+l])l++;
+      nearLen=l;nearDist=p-q;
+      const slot=p*K+(k<K?k:K-2);ml[slot]=l;md[slot]=p-q;
+    }else nearLen=0;
+    if(best>=3){oldLen=best;let slot=p*K;for(let j=1;j<K;j++)if(ml[p*K+j]>ml[slot])slot=p*K+j;oldDist=md[slot];oldLen=ml[slot];}else oldLen=0;
+  }
+  return {ml,md};
+}
+const PARSE_LENGTHS=[];
+for(let l=3;l<=258;l++)if(l<=18||l===258||LS[l]!==LS[l+1])PARSE_LENGTHS.push(l);
+function optimalParse(raw,matches,blockSize=BLOCK_SIZE,refinementBytes=raw.length<=FULL_REFINEMENT_BYTES?raw.length:LARGE_REFINEMENT_BYTES,onParse=null){
+  const n=raw.length,lens=new Uint16Array(n),dists=new Uint16Array(n),cost=new Float64Array(n+1),{ml,md}=matches,blocks=[];
+  // Seed the model with a longest-match parse, including all literal symbols with pseudocounts.
+  for(let p=0;p<n;){let l=0,d=0;for(let k=0;k<4;k++)if(ml[p*4+k]>l){l=ml[p*4+k];d=md[p*4+k];}lens[p]=l;dists[p]=d;p+=l||1;}
+  for(let start=0;start<n;){let end=Math.min(n,start+blockSize); // Do not cut a seed match at the boundary.
+    let p=start;while(p<end)p+=lens[p]||1;end=Math.min(p,n);blocks.push([start,end]);start=end;
+  }
+  if(!blocks.length)blocks.push([0,0]);
+  // First pass visits n positions. Refinement visits only complete blocks fitting
+  // min(n, refinementBytes), hence at most n + min(n, refinementBytes) total.
+  for(let it=0;it<2;it++){
+    if(it===1&&blocks[0][1]>refinementBytes)break;
+    for(const [start,end] of blocks){
+      if(it===1&&end>Math.min(n,refinementBytes))break;
+      const {lf,df}=tokenStats(raw,start,end,lens,dists),lc=new Float64Array(286),dc=new Float64Array(30),lengthCost=new Float64Array(259);
+      let lt=0,dt=0;for(const f of lf)lt+=f;for(const f of df)dt+=f;
+      for(let s=0;s<286;s++)lc[s]=Math.log2(lt+286)-Math.log2(lf[s]+1);
+      for(let s=0;s<30;s++)dc[s]=Math.log2(dt+30)-Math.log2(df[s]+1)+DIST_EXTRA[s];
+      for(let l=3;l<=258;l++)lengthCost[l]=lc[LS[l]]+LEN_EXTRA[LS[l]-257];
+      cost[end]=0;
+      for(let p=end-1;p>=start;p--){
+        let best=cost[p+1]+lc[raw[p]],bl=0,bd=0;
+        for(let k=0;k<4;k++){
+          const at=p*4+k,max=Math.min(ml[at],end-p);if(max<3)continue;
+          const d=md[at],base=dc[DC[d]];
+          // Equal maximum lengths expose identical edges. Evaluate only the cheapest
+          // distance; preserve the first candidate when costs tie.
+          let dominated=false;
+          for(let j=0;j<4;j++)if(j!==k&&Math.min(ml[p*4+j],end-p)===max){
+            const other=dc[DC[md[p*4+j]]];
+            if(other<base||(other===base&&j<k)){dominated=true;break;}
+          }
+          if(dominated)continue;
+          // At most 145 edges/position: one literal plus four times
+          // (33 fixed lengths + three match-end lengths), including duplicates.
+          for(let j=0;j<PARSE_LENGTHS.length;j++){
+            const l=PARSE_LENGTHS[j];if(l>=max)break;
+            const v=cost[p+l]+lengthCost[l]+base;if(v<best){best=v;bl=l;bd=d;}
+          }
+          for(let l=Math.max(3,max-2);l<=max;l++){
+            const v=cost[p+l]+lengthCost[l]+base;if(v<best){best=v;bl=l;bd=d;}
+          }
+        }
+        cost[p]=best;lens[p]=bl;dists[p]=bd;
+      }
+    }
+    if(onParse)onParse({lens,dists,blocks});
+  }
+  return {lens,dists,blocks};
+}
+function writeParsed(raw,parsed){
+  const w=new BitWriter(raw.length+65536);w.put(0x78,8);w.put(0xda,8);
+  for(let i=0;i<parsed.blocks.length;i++){const [s,e]=parsed.blocks[i];emitBlock(w,raw,s,e,parsed.lens,parsed.dists,i===parsed.blocks.length-1);}
+  w.align();let a=1,b=0;
+  for(let p=0;p<raw.length;){const end=Math.min(raw.length,p+5552);for(;p<end;p++){a+=raw[p];b+=a;}a%=65521;b%=65521;}
+  w.put(b>>>8,8);w.put(b&255,8);w.put(a>>>8,8);w.put(a&255,8);
+  const z=w.out.slice(0,w.at),check=inflateSync(z);
+  if(!Buffer.from(raw.buffer,raw.byteOffset,raw.byteLength).equals(check))throw Error('custom deflate round-trip failed');
+  return z;
+}
+function customDeflate(raw,blockSize=BLOCK_SIZE,chain=CHAIN_LIMIT,refinementBytes=raw.length<=FULL_REFINEMENT_BYTES?raw.length:LARGE_REFINEMENT_BYTES){
+  const matches=findMatches(raw,chain);
+  let best=null;
+  optimalParse(raw,matches,blockSize,refinementBytes,parsed=>{
+    const z=writeParsed(raw,parsed);if(!best||z.length<best.length)best=z;
+  });
+  return best;
+}
+
+// Finish and write every round-1 answer before spending any time on custom deflate.
+const candidates=[];
 for(const id of readdirSync(I).sort()){
   const src=readFileSync(join(I,id,'image.png'));
-  let output;
+  let output=src;
   try{
     const im=decode(new Uint8Array(src.buffer,src.byteOffset,src.byteLength));
-    output=encode(im.rgba,im.width,im.height);
+    const c=encode(im.rgba,im.width,im.height);
+    candidates.push({id,...c});
+    output=makePng(c.w,c.h,c.ct,c.z,c.plte,c.trns);
+  }catch(err){
+    // Preserve the supplied valid PNG if the baseline encoder cannot handle this input.
   }
-  catch(err){
-    // If optimization fails, the supplied file is itself a valid lossless PNG.
-    output=new Uint8Array(src.buffer,src.byteOffset,src.byteLength);
-  }
-  mkdirSync(join(O,id),{
-    recursive:true
-  }
-  );
+  mkdirSync(join(O,id),{recursive:true});
   writeFileSync(join(O,id,'image.png'),output);
+}
+// RGB/RGBA images first, largest existing streams first within each group.
+candidates.sort((a,b)=>Number(b.ct===2||b.ct===6)-Number(a.ct===2||a.ct===6)||b.z.length-a.z.length||(a.id<b.id?-1:a.id>b.id?1:0));
+for(const c of candidates){
+  try{
+    const z=customDeflate(c.raw);
+    if(z&&z.length<c.z.length){
+      writeFileSync(join(O,c.id,'image.png'),makePng(c.w,c.h,c.ct,z,c.plte,c.trns));
+    }
+  }catch(err){
+    // The already-written round-1 answer is retained on loss or any error.
+  }
 }
